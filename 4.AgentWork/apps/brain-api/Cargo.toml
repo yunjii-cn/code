@@ -1,0 +1,23 @@
+[package]
+name = "aw-brain-api"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+description = "AW 大脑对外任务 API（读取桌面端 AI 配置，暴露 HTTP 任务接口）"
+publish = false
+
+[[bin]]
+name = "aw-brain-api"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+timeflow-ai = { path = "../../platformkit/crates/timeflow-ai" }
