@@ -89,6 +89,47 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// 解析传输模式：
+///   `--http [addr]` / `--http=addr` / 环境变量 `AW_MCP_HTTP` → HTTP（服务端可直连）
+///   `--stdio`（缺省）→ stdio（桌面端父进程拉起）
+/// 显式 `--stdio` 优先级最高，避免桌面端被环境变量意外改成 HTTP 而收不到 stdio 响应。
+fn http_addr_from_args() -> Option<String> {
+    let mut it = std::env::args().skip(1).peekable();
+    let mut want_http = false;
+    let mut addr = String::new();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--stdio" => return None,
+            "--http" => {
+                want_http = true;
+                if let Some(next) = it.peek() {
+                    if !next.starts_with('-') {
+                        addr = it.next().unwrap_or_default();
+                    }
+                }
+            }
+            other if other.starts_with("--http=") => {
+                want_http = true;
+                addr = other["--http=".len()..].to_string();
+            }
+            _ => {}
+        }
+    }
+    if !want_http {
+        if let Ok(v) = std::env::var("AW_MCP_HTTP") {
+            if !v.trim().is_empty() {
+                want_http = true;
+                addr = v;
+            }
+        }
+    }
+    if want_http {
+        Some(aw_mcp_bridge::http::normalize_addr(&addr))
+    } else {
+        None
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let server = Arc::new(Server::new(default_settings_path()));
     // 自动清扫：启动一次总是执行（off 除外）；周期默认每小时（AW_INFLIGHT_SWEEP_SECS 可调）
@@ -99,6 +140,11 @@ fn main() -> std::io::Result<()> {
             server.run_startup_sweep();
             server.start_periodic_sweep(interval);
         }
+    }
+    // HTTP 模式：同一个 Server，只换入站方式。stdout 不再承载协议，日志走 stderr。
+    if let Some(addr) = http_addr_from_args() {
+        eprintln!("[aw-mcp-bridge] transport=http bind={addr} (POST /mcp, GET /health)");
+        return aw_mcp_bridge::http::serve(server, &addr);
     }
     let write_gate = Arc::new(Mutex::new(()));
     let active = ActiveExecutions::new();
