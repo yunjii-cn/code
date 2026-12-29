@@ -94,6 +94,10 @@ pub struct TeamState {
     >,
     /// 是否开启工具审批（默认关闭，避免无交互时挂起）
     pub approval_enabled: std::sync::atomic::AtomicBool,
+    /// 待决策的审批请求（approval_id → 请求详情，用于生成持久化规则）
+    pub pending_approval_requests: std::sync::Arc<
+        Mutex<std::collections::HashMap<String, agent_team::ApprovalRequest>>,
+    >,
     /// diff 回放的基线快照（执行前自动采集）
     pub snapshot_baseline: Mutex<Option<agent_team::WorkspaceSnapshot>>,
 }
@@ -110,6 +114,9 @@ impl Default for TeamState {
             agent_cancels: Mutex::new(std::collections::HashMap::new()),
             approvals: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             approval_enabled: std::sync::atomic::AtomicBool::new(false),
+            pending_approval_requests: std::sync::Arc::new(Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             snapshot_baseline: Mutex::new(None),
         }
     }
@@ -131,6 +138,10 @@ struct DesktopApprover {
             tokio::sync::oneshot::Receiver<agent_team::ApprovalDecision>,
         >,
     >,
+    /// 与 TeamState 共享的待决策请求详情
+    pending: std::sync::Arc<
+        Mutex<std::collections::HashMap<String, agent_team::ApprovalRequest>>,
+    >,
 }
 
 impl agent_team::ToolApprover for DesktopApprover {
@@ -144,6 +155,10 @@ impl agent_team::ToolApprover for DesktopApprover {
             .lock()
             .unwrap()
             .insert(request.approval_id.clone(), rx);
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(request.approval_id.clone(), request.clone());
     }
 
     fn approve<'life0, 'async_trait>(
@@ -1542,6 +1557,26 @@ pub struct AgentChatResult {
     pub elapsed_ms: u64,
 }
 
+/// 当前工作目录根（审批策略、会话库、diff 基线共用）
+fn workspace_root(state: &tauri::State<'_, crate::AppState>) -> std::path::PathBuf {
+    state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir())
+}
+
+/// 打开当前工作目录下的审批策略中心（<root>/.aw/approval-policy.json）
+fn open_approval_policy(
+    state: &tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::ApprovalPolicyStore> {
+    let path = agent_team::ApprovalPolicyStore::default_path(workspace_root(state));
+    agent_team::ApprovalPolicyStore::open(&path)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
 /// 构造真实 AgentLoop 所需的引擎、工具注册表与配置
 fn prepare_agent_context(
     state: &tauri::State<'_, crate::AppState>,
@@ -1603,15 +1638,20 @@ pub async fn stream_agent_thinking(
         .approval_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
     if approval_on {
-        let approvals = std::sync::Arc::clone(&state.team.approvals);
-        loop_ = loop_.with_approver(std::sync::Arc::new(DesktopApprover {
-            approvals,
+        let policy_store = std::sync::Arc::new(open_approval_policy(&state)?);
+        let interactive = std::sync::Arc::new(DesktopApprover {
+            approvals: std::sync::Arc::clone(&state.team.approvals),
             receivers: Mutex::new(std::collections::HashMap::new()),
-        }));
+            pending: std::sync::Arc::clone(&state.team.pending_approval_requests),
+        });
+        loop_ = loop_.with_approver(std::sync::Arc::new(
+            policy_store.approver(Some(interactive)),
+        ) as std::sync::Arc<dyn agent_team::ToolApprover>);
     }
     let result = loop_.run(&requirement).await;
     state.team.agent_cancels.lock().unwrap().remove(&key);
     state.team.approvals.lock().unwrap().clear();
+    state.team.pending_approval_requests.lock().unwrap().clear();
     let result = result.map_err(|e| crate::AppError::Other(e.to_string()))?;
     Ok(result.content)
 }
@@ -1632,13 +1672,31 @@ pub async fn set_tool_approval(
     Ok(enabled)
 }
 
+/// 审批策略视图（供前端策略中心展示）
+#[derive(serde::Serialize)]
+pub struct ApprovalPolicyView {
+    pub path: String,
+    pub version: u32,
+    pub rules: Vec<agent_team::ApprovalRule>,
+}
+
 /// 回传工具审批决策（approval_id 来自 approval_required 事件）
+///
+/// `remember_scope`：Some("tool"/"params"/"global") 时把本次决策落盘为持久化规则，
+/// 后续同类工具调用无需再次弹窗；None 表示仅本次生效。
 #[tauri::command]
 pub async fn approve_tool_call(
     approval_id: String,
     allowed: bool,
+    remember_scope: Option<String>,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<bool> {
+    let request = state
+        .team
+        .pending_approval_requests
+        .lock()
+        .unwrap()
+        .remove(&approval_id);
     let tx = state.team.approvals.lock().unwrap().remove(&approval_id);
     match tx {
         Some(tx) => {
@@ -1647,11 +1705,90 @@ pub async fn approve_tool_call(
             } else {
                 agent_team::ApprovalDecision::Deny
             };
+            if let (Some(scope_name), Some(req)) = (remember_scope, request) {
+                let scope = agent_team::ApprovalScope::from_request(&req, &scope_name)
+                    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+                let store = open_approval_policy(&state)?;
+                store
+                    .add_rule(scope, decision, None)
+                    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+            }
             let _ = tx.send(decision);
             Ok(true)
         }
         None => Ok(false),
     }
+}
+
+/// 读取审批策略规则列表与落盘路径
+#[tauri::command]
+pub async fn get_approval_policy(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<ApprovalPolicyView> {
+    let store = open_approval_policy(&state)?;
+    let policy = store.policy();
+    Ok(ApprovalPolicyView {
+        path: store.path().display().to_string(),
+        version: policy.version,
+        rules: policy.rules,
+    })
+}
+
+/// 手动新增审批策略规则（scope: tool / params / global；decision: allow / deny）
+#[tauri::command]
+pub async fn add_approval_rule(
+    tool_name: String,
+    scope: String,
+    decision: String,
+    note: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::ApprovalRule> {
+    let decision = match decision.as_str() {
+        "allow" => agent_team::ApprovalDecision::Allow,
+        "deny" => agent_team::ApprovalDecision::Deny,
+        other => {
+            return Err(crate::AppError::Other(format!(
+                "未知审批决策: {other}（支持 allow / deny）"
+            )))
+        }
+    };
+    let scope = match scope.as_str() {
+        "global" => agent_team::ApprovalScope::Global,
+        "tool" => agent_team::ApprovalScope::Tool { tool_name },
+        other => {
+            return Err(crate::AppError::Other(format!(
+                "手动添加规则仅支持 tool / global 作用域（params 规则请在审批时选择记住参数）: {other}"
+            )))
+        }
+    };
+    let store = open_approval_policy(&state)?;
+    store
+        .add_rule(scope, decision, note)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 删除一条审批策略规则
+#[tauri::command]
+pub async fn remove_approval_rule(
+    rule_id: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    let store = open_approval_policy(&state)?;
+    store
+        .remove_rule(&rule_id)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 清空全部审批策略规则
+#[tauri::command]
+pub async fn clear_approval_rules(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    let store = open_approval_policy(&state)?;
+    store
+        .clear()
+        .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(true)
 }
 
 /// 采集当前工作目录快照作为 diff 回放基线，返回文件数

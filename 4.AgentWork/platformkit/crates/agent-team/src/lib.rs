@@ -62,6 +62,8 @@ mod security;
 mod multi_entry;
 mod agent_loop;
 mod approval;
+mod approval_policy;
+mod acp;
 mod executor;
 mod dag_executor;
 mod workspace_snapshot;
@@ -71,6 +73,11 @@ pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, E
 pub use approval::{
     AllowAllApprover, ApprovalDecision, ApprovalRequest, ReadOnlyApprover, ToolApprover,
 };
+pub use approval_policy::{
+    ApprovalPolicy, ApprovalPolicyStore, ApprovalRule, ApprovalScope, PolicyApprover,
+    params_fingerprint,
+};
+pub use acp::{AcpConfig, serve, serve_stdio, trim_history};
 pub use dag_executor::{
     DagExecutionOptions, DagReviewer, EventSink, OrchestratorReviewer, TaskExecutionRecord,
     build_request as build_dag_task_request, build_task_prompt,

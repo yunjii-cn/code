@@ -5,7 +5,8 @@
 // - 桌面端注入 ChannelApprover，把审批请求经 agent_stream 事件推给前端，
 //   用户点击允许/拒绝后由 approve_tool_call 命令唤醒等待中的 oneshot。
 //
-// 语义边界：审批只决定「本次工具调用是否执行」，不做持久化策略引擎或权限系统。
+// 语义边界：审批器只决定「本次工具调用是否执行」；
+// 持久化规则与策略中心由 approval_policy.rs 提供，二者通过 PolicyApprover 组合。
 
 use crate::error::Result;
 use async_trait::async_trait;

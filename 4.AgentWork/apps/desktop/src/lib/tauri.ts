@@ -601,12 +601,66 @@ export async function setToolApproval(enabled: boolean): Promise<boolean> {
   return invoke<boolean>("set_tool_approval", { enabled });
 }
 
-/** 回传工具审批决策 */
+/** 回传工具审批决策（rememberScope: "tool" / "params" / "global" / undefined 仅本次） */
 export async function approveToolCall(
   approvalId: string,
-  allowed: boolean
+  allowed: boolean,
+  rememberScope?: string
 ): Promise<boolean> {
-  return invoke<boolean>("approve_tool_call", { approvalId, allowed });
+  return invoke<boolean>("approve_tool_call", {
+    approvalId,
+    allowed,
+    rememberScope: rememberScope ?? null,
+  });
+}
+
+/** 审批策略规则 */
+export interface ApprovalRule {
+  id: string;
+  scope:
+    | { kind: "global" }
+    | { kind: "tool"; tool_name: string }
+    | { kind: "tool_params"; tool_name: string; params_fingerprint: string };
+  decision: "allow" | "deny";
+  created_at: string;
+  note?: string;
+}
+
+/** 审批策略视图 */
+export interface ApprovalPolicyView {
+  path: string;
+  version: number;
+  rules: ApprovalRule[];
+}
+
+/** 读取审批策略与规则列表 */
+export async function getApprovalPolicy(): Promise<ApprovalPolicyView> {
+  return invoke<ApprovalPolicyView>("get_approval_policy");
+}
+
+/** 手动新增审批策略规则（scope: tool / global；decision: allow / deny） */
+export async function addApprovalRule(
+  toolName: string,
+  scope: string,
+  decision: string,
+  note?: string
+): Promise<ApprovalRule> {
+  return invoke<ApprovalRule>("add_approval_rule", {
+    toolName,
+    scope,
+    decision,
+    note: note ?? null,
+  });
+}
+
+/** 删除审批策略规则 */
+export async function removeApprovalRule(ruleId: string): Promise<boolean> {
+  return invoke<boolean>("remove_approval_rule", { ruleId });
+}
+
+/** 清空审批策略规则 */
+export async function clearApprovalRules(): Promise<boolean> {
+  return invoke<boolean>("clear_approval_rules");
 }
 
 /** 工作目录文件 diff（diff 回放） */

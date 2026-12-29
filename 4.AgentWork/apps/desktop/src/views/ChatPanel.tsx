@@ -29,7 +29,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { streamAgentThinking, cancelAgentStream, setToolApproval, approveToolCall,
-  type StreamEvent,
+  getApprovalPolicy, removeApprovalRule, clearApprovalRules,
+  type StreamEvent, type ApprovalRule,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -115,6 +116,9 @@ export default function ChatPanel() {
   /** 工具审批开关（开启后每次工具调用需用户允许/拒绝） */
   const [approvalEnabled, setApprovalEnabled] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  /** 审批策略中心（持久化规则） */
+  const [policyRules, setPolicyRules] = useState<ApprovalRule[]>([]);
+  const [policyOpen, setPolicyOpen] = useState(false);
   /** 对话轮次（D4 多轮上下文） */
   const [roundCount, setRoundCount] = useState(0);
 
@@ -284,15 +288,54 @@ export default function ChatPanel() {
     };
   }, []);
 
-  /** 回传工具审批决策 */
-  const handleApproval = useCallback(async (approvalId: string, allowed: boolean) => {
-    setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+  /** 读取持久化审批策略 */
+  const refreshPolicy = useCallback(async () => {
     try {
-      await approveToolCall(approvalId, allowed);
+      const view = await getApprovalPolicy();
+      setPolicyRules(view.rules);
     } catch (err) {
-      console.warn("回传审批决策失败:", err);
+      console.warn("读取审批策略失败:", err);
     }
   }, []);
+
+  useEffect(() => {
+    void refreshPolicy();
+  }, [refreshPolicy]);
+
+  /** 回传工具审批决策（可选落盘为持久化规则） */
+  const handleApproval = useCallback(
+    async (approvalId: string, allowed: boolean, rememberScope?: string) => {
+      setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+      try {
+        await approveToolCall(approvalId, allowed, rememberScope);
+        if (rememberScope) void refreshPolicy();
+      } catch (err) {
+        console.warn("回传审批决策失败:", err);
+      }
+    },
+    [refreshPolicy]
+  );
+
+  /** 删除 / 清空审批策略规则 */
+  const handleRemoveRule = useCallback(
+    async (ruleId: string) => {
+      try {
+        await removeApprovalRule(ruleId);
+        await refreshPolicy();
+      } catch (err) {
+        console.warn("删除审批规则失败:", err);
+      }
+    },
+    [refreshPolicy]
+  );
+  const handleClearRules = useCallback(async () => {
+    try {
+      await clearApprovalRules();
+      await refreshPolicy();
+    } catch (err) {
+      console.warn("清空审批规则失败:", err);
+    }
+  }, [refreshPolicy]);
 
   /** 切换工具审批开关并同步后端 */
   const handleToggleApproval = useCallback(async (enabled: boolean) => {
@@ -544,18 +587,39 @@ export default function ChatPanel() {
                 <pre className="text-zinc-500 whitespace-pre-wrap max-h-24 overflow-auto">
                   {ap.arguments.slice(0, 1000)}
                 </pre>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     onClick={() => void handleApproval(ap.approval_id, true)}
                     className="px-2.5 py-1 rounded-lg bg-green-700 hover:bg-green-600 text-white"
                   >
-                    允许
+                    允许（仅本次）
+                  </button>
+                  <button
+                    onClick={() => void handleApproval(ap.approval_id, true, "tool")}
+                    className="px-2.5 py-1 rounded-lg bg-green-900/70 hover:bg-green-800 border border-green-700/60 text-green-200"
+                    title="保存规则：总是允许该工具"
+                  >
+                    总是允许该工具
+                  </button>
+                  <button
+                    onClick={() => void handleApproval(ap.approval_id, true, "params")}
+                    className="px-2.5 py-1 rounded-lg bg-green-900/40 hover:bg-green-900 border border-green-700/40 text-green-300"
+                    title="保存规则：仅允许此工具 + 此参数组合"
+                  >
+                    允许此参数
                   </button>
                   <button
                     onClick={() => void handleApproval(ap.approval_id, false)}
                     className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300"
                   >
-                    拒绝
+                    拒绝（仅本次）
+                  </button>
+                  <button
+                    onClick={() => void handleApproval(ap.approval_id, false, "tool")}
+                    className="px-2.5 py-1 rounded-lg bg-red-900/50 hover:bg-red-900 border border-red-800/50 text-red-200"
+                    title="保存规则：总是拒绝该工具"
+                  >
+                    总是拒绝该工具
                   </button>
                 </div>
               </div>
@@ -612,16 +676,81 @@ export default function ChatPanel() {
         </div>
         <div className="mt-2 flex items-center justify-between gap-2 text-xs text-zinc-600">
           <p>{t("chat.footer", { n: 6 })}</p>
-          <label className="flex items-center gap-1.5 cursor-pointer text-zinc-400">
-            <input
-              type="checkbox"
-              checked={approvalEnabled}
-              onChange={(e) => void handleToggleApproval(e.target.checked)}
-              className="accent-brand-500"
-            />
-            工具审批（写操作需确认）
-          </label>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setPolicyOpen((v) => !v);
+                void refreshPolicy();
+              }}
+              className="text-zinc-400 hover:text-zinc-200 underline-offset-2 hover:underline"
+            >
+              审批策略中心 ({policyRules.length})
+            </button>
+            <label className="flex items-center gap-1.5 cursor-pointer text-zinc-400">
+              <input
+                type="checkbox"
+                checked={approvalEnabled}
+                onChange={(e) => void handleToggleApproval(e.target.checked)}
+                className="accent-brand-500"
+              />
+              工具审批（写操作需确认）
+            </label>
+          </div>
         </div>
+        {policyOpen && (
+          <div className="mt-2 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 text-xs space-y-1.5 max-h-40 overflow-auto">
+            <div className="flex items-center justify-between text-zinc-400">
+              <span>已落盘规则（命中时自动决策，无需再次弹窗）</span>
+              {policyRules.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearRules()}
+                  className="text-red-400 hover:text-red-300"
+                >
+                  清空
+                </button>
+              )}
+            </div>
+            {policyRules.length === 0 ? (
+              <div className="text-zinc-600">暂无规则。审批时选「总是允许/拒绝」即可保存。</div>
+            ) : (
+              policyRules.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between gap-2 rounded bg-zinc-800/60 px-2 py-1"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={
+                        r.decision === "allow"
+                          ? "text-green-400 font-medium"
+                          : "text-red-400 font-medium"
+                      }
+                    >
+                      {r.decision === "allow" ? "允许" : "拒绝"}
+                    </span>
+                    <span className="text-zinc-300 truncate">
+                      {r.scope.kind === "global"
+                        ? "所有工具"
+                        : r.scope.kind === "tool"
+                          ? `工具 ${r.scope.tool_name}`
+                          : `工具 ${r.scope.tool_name}（参数 ${r.scope.params_fingerprint}）`}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveRule(r.id)}
+                    className="text-zinc-500 hover:text-red-400 shrink-0"
+                    title="删除规则"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

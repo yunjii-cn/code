@@ -8,7 +8,7 @@
 |---|---|---|
 | L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执、工具审批卡片、diff 回放） |
 | L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发；P4 已接入 `Coder::write_artifact` 与文件快照验收；P5 桌面端可选「结构化 Coder」后端 |
-| **L2 自主执行层** | `agent-team/src/{agent_loop,approval}.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 可中断 + 工具审批 + 会话落盘 |
+| **L2 自主执行层** | `agent-team/src/{agent_loop,approval,approval_policy,acp}.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 可中断 + 工具审批 + 持久化策略中心 + 常驻 ACP 会话 + 会话落盘 |
 | **L1 协议与工具** | `timeflow-ai/src/tools.rs`、`llm.rs`、`tool_provider.rs`（扩展） | **补齐**：OpenAI function-calling、SSE 流式解析、工具 schema 暴露 |
 | **L1 内部执行后端** | `agent-team/src/executor.rs`（新增） | **补齐**：Claude Code / OpenCode / Codex 适配器 |
 | L1 命令执行 | `apps/mcp-bridge/src/server.rs` | 既有生产级实现，未改 |
@@ -115,6 +115,27 @@
 
 回归：`cargo test -p agent-team` 783+11+10 全过、`cargo test -p timeflow-ai` 78 全过（其中 `search::tests::test_search_database_query` 偶发 flaky，Mock embedding 哈希并列所致，复测通过，本轮未改 `timeflow-ai`）、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
 
-## 9. 尚未完成（后续迭代）
+## 9. P6：审批策略持久化与常驻 ACP 会话（2026-12-29 续）
 
-- 常驻 ACP 会话；审批决策持久化与策略中心（当前为会话内一次性允许/拒绝，未落盘为规则）。
+### P6a 审批策略中心（落盘规则 + 优先级短路）
+
+- 新增 `approval_policy.rs`：`ApprovalScope`（`global` < `tool` < `tool_params`，精度越高优先级越高）、`ApprovalRule`、`ApprovalPolicy` / `ApprovalPolicyStore`（`<root>/.aw/approval-policy.json`，自动建父目录）、`params_fingerprint`（FNV-1a 64 位，键顺序无关）、`PolicyApprover`（命中规则直接决策，未命中才回退交互审批器；无规则且无交互器时默认 Deny）。
+- 桌面端 `commands/team.rs`：`TeamState.pending_approval_requests` 保存待决策请求详情；`approve_tool_call(approval_id, allowed, remember_scope)` 支持 `tool` / `params` / `global` 作用域落盘；新增 `get_approval_policy` / `add_approval_rule` / `remove_approval_rule` / `clear_approval_rules` 命令；`stream_agent_thinking` 用 `PolicyApprover(DesktopApprover)` 组合。
+- `ChatPanel.tsx`：审批卡片增加「允许（仅本次）/ 总是允许该工具 / 允许此参数 / 拒绝（仅本次）/ 总是拒绝该工具」；页脚新增「审批策略中心 (N)」折叠面板，可查看、删除、清空规则。
+- 实测（`examples/approval_policy_strata.rs`，真实本地 Qwen4）：首轮弹窗 `prompted=1` 并记住参数级 Allow 规则；重新打开策略文件（模拟重启）后同请求 `prompted=0`、读出验证码 `AW-POL-7749`（1259 ms + 637 ms），持久化与短路生效。
+
+### P6b AgentLoop 常驻上下文与 ACP stdio 桥
+
+- `agent_loop.rs`：`with_history(Vec<LlmMessage>)` 注入历史上下文，`AgentLoopResult.messages` 导出完整对话历史（含最终 assistant 消息），供常驻会话跨轮复用。
+- 新增 `acp.rs` + `examples/acp_stdio.rs`：ACP v1 JSON-RPC 2.0 stdio 常驻服务。
+  - client → server：`initialize` / `session/new` / `session/prompt` / `session/cancel` / `ping`；
+  - server → client：`session/update` 通知（`agent_message_chunk` / `tool_call` / `tool_call_update`）与 `session/request_permission` 请求（allow_once / allow_always_tool / allow_always_params / reject_once / reject_always_tool）；
+  - 会话历史按 `user` 消息边界裁剪（`trim_history`），避免切断 `tool_calls` ↔ `tool` 结果配对；
+  - 权限决策经 `PolicyApprover(AcpToolApprover)` 复用 P6a 策略中心，命中规则即跳过客户端弹窗。
+- 端到端实测（`tests/acp_stdio_e2e.py`，真实本地 Qwen4）：`initialize` → `session/new` → 首轮 prompt（权限请求 1 次 + 参数级规则落盘）→ 同会话次轮 prompt（权限请求 0 次）→ 第三轮追问文件名，正确继承历史上下文答出 `demo.txt`，全链路 PASS。
+
+回归：`cargo test -p agent-team` **790+11+10**、`cargo test -p timeflow-ai` **78**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
+
+## 10. 尚未完成（后续迭代）
+
+- 多客户端并发编辑同一工作目录时的 ACP 会话冲突仲裁；ACP 会话历史落盘（当前在常驻进程内存中，进程重启后需重建会话）。

@@ -69,6 +69,8 @@ pub struct AgentLoopResult {
     pub elapsed_ms: u64,
     /// 是否被用户主动中断
     pub cancelled: bool,
+    /// 本轮完整对话历史（含 system、预置历史、工具调用与结果，供常驻会话复用）
+    pub messages: Vec<LlmMessage>,
 }
 
 /// 中断令牌（ChatPanel 的「停止」按钮 → 中断后端 AgentLoop）
@@ -127,6 +129,7 @@ pub struct AgentLoop<'a> {
     emitter: Option<EventEmitter>,
     cancel: Option<CancelToken>,
     approver: Option<Arc<dyn ToolApprover>>,
+    history: Vec<LlmMessage>,
 }
 
 /// 等待中断令牌；无令牌时永不就绪
@@ -151,6 +154,7 @@ impl<'a> AgentLoop<'a> {
             emitter: None,
             cancel: None,
             approver: None,
+            history: Vec::new(),
         }
     }
 
@@ -169,6 +173,12 @@ impl<'a> AgentLoop<'a> {
     /// 绑定工具审批器（开启后每次工具调用前请求授权）
     pub fn with_approver(mut self, approver: Arc<dyn ToolApprover>) -> Self {
         self.approver = Some(approver);
+        self
+    }
+
+    /// 注入历史对话消息（常驻会话跨轮复用上下文；不含 system 消息）
+    pub fn with_history(mut self, history: Vec<LlmMessage>) -> Self {
+        self.history = history;
         self
     }
 
@@ -207,10 +217,9 @@ impl<'a> AgentLoop<'a> {
     pub async fn run(&self, prompt: &str) -> Result<AgentLoopResult> {
         let started = Instant::now();
         let tool_defs = self.tools.tool_definitions();
-        let mut messages = vec![
-            LlmMessage::system(self.system_prompt()),
-            LlmMessage::user(prompt),
-        ];
+        let mut messages = vec![LlmMessage::system(self.system_prompt())];
+        messages.extend(self.history.iter().cloned());
+        messages.push(LlmMessage::user(prompt));
         let mut session = SessionRecord::new(&self.config.workflow_id)
             .with_employee(&self.config.role_id)
             .with_title(prompt.chars().take(80).collect::<String>());
@@ -279,7 +288,12 @@ impl<'a> AgentLoop<'a> {
 
             let mut turn = TurnRecord::new("assistant", &text).with_tokens(round_tokens);
             if response.tool_calls.is_empty() {
-                final_content = text;
+                final_content = text.clone();
+                messages.push(LlmMessage {
+                    role: "assistant".to_string(),
+                    content: text,
+                    ..Default::default()
+                });
                 session.push_turn(turn);
                 break;
             }
@@ -488,6 +502,7 @@ impl<'a> AgentLoop<'a> {
             total_tokens,
             elapsed_ms,
             cancelled,
+            messages,
         })
     }
 }
@@ -598,6 +613,55 @@ mod tests {
         let store = SessionStore::open(dir.path().join("sessions/state.db")).unwrap();
         assert_eq!(store.session_count().unwrap(), 1);
         assert_eq!(store.total_tool_calls().unwrap(), 1);
+    }
+
+    struct RecordingEngine {
+        seen: std::sync::Mutex<Vec<LlmMessage>>,
+    }
+
+    #[async_trait]
+    impl LlmEngine for RecordingEngine {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        async fn chat(&self, _messages: Vec<LlmMessage>) -> timeflow_ai::Result<LlmResponse> {
+            unreachable!()
+        }
+
+        async fn chat_with_tools(
+            &self,
+            messages: Vec<LlmMessage>,
+            _tools: Vec<ToolDefinition>,
+        ) -> timeflow_ai::Result<LlmResponse> {
+            *self.seen.lock().unwrap() = messages;
+            Ok(LlmResponse {
+                content: "已收到历史".to_string(),
+                total_tokens: Some(5),
+                tool_calls: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_reuses_history_and_exports_messages() {
+        let engine = RecordingEngine {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let history = vec![
+            LlmMessage::user("验证码是 AW-HIST-42"),
+            LlmMessage::assistant_tool_calls(Vec::new(), "已记住"),
+        ];
+        let loop_ = AgentLoop::new(&engine, Arc::new(ToolRegistry::new()), AgentLoopConfig::default())
+            .with_history(history);
+        let result = loop_.run("验证码是什么？").await.unwrap();
+        let seen = engine.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].role, "system");
+        assert_eq!(seen[1].content, "验证码是 AW-HIST-42");
+        assert_eq!(seen[3].content, "验证码是什么？");
+        assert_eq!(result.messages.len(), 5);
+        assert_eq!(result.messages[4].content, "已收到历史");
     }
 
     #[tokio::test]
