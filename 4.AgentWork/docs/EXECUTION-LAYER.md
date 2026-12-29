@@ -8,7 +8,7 @@
 |---|---|---|
 | L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执、工具审批卡片、diff 回放） |
 | L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发；P4 已接入 `Coder::write_artifact` 与文件快照验收；P5 桌面端可选「结构化 Coder」后端 |
-| **L2 自主执行层** | `agent-team/src/{agent_loop,approval,approval_policy,acp}.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 可中断 + 工具审批 + 持久化策略中心 + 常驻 ACP 会话 + 会话落盘 |
+| **L2 自主执行层** | `agent-team/src/{agent_loop,approval,approval_policy,acp,acp_session,workspace_lease}.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 可中断 + 工具审批 + 持久化策略中心 + 常驻 ACP 会话（历史落盘/重启恢复）+ 工作目录并发租约仲裁 |
 | **L1 协议与工具** | `timeflow-ai/src/tools.rs`、`llm.rs`、`tool_provider.rs`（扩展） | **补齐**：OpenAI function-calling、SSE 流式解析、工具 schema 暴露 |
 | **L1 内部执行后端** | `agent-team/src/executor.rs`（新增） | **补齐**：Claude Code / OpenCode / Codex 适配器 |
 | L1 命令执行 | `apps/mcp-bridge/src/server.rs` | 既有生产级实现，未改 |
@@ -136,6 +136,30 @@
 
 回归：`cargo test -p agent-team` **790+11+10**、`cargo test -p timeflow-ai` **78**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
 
-## 10. 尚未完成（后续迭代）
+## 10. P7：ACP 会话历史落盘与工作目录并发租约仲裁（2026-12-29 续）
 
-- 多客户端并发编辑同一工作目录时的 ACP 会话冲突仲裁；ACP 会话历史落盘（当前在常驻进程内存中，进程重启后需重建会话）。
+### P7a 会话历史落盘 + `session/load` 恢复
+
+- 新增 `acp_session.rs`：`AcpSessionRecord` / `AcpSessionStore`，每会话一个 `<root>/.aw/acp-sessions/<sessionId>.json`（原子写 tmp + rename），记录 `cwd`、完整 `history: Vec<LlmMessage>`、归属 `owner` 与时间戳；会话 ID 只接受 `[A-Za-z0-9_-]` 防路径穿越。
+- ⚠️ **跨进程 ID 唯一性修复**：原先 `next_session_id` 每进程从 1 起，落盘后多进程会撞 `sess_2`；现改为 `sess_{timestamp_ms}_{pid}_{seq}`。
+- `acp.rs`：`initialize` 声明 `serverCapabilities.loadSession: true`；`session/new` 落盘初始记录、`session/prompt` 完成后保存历史；新增 `session/load`（按 `user` 边界裁剪后恢复上下文）、`session/list`、`session/delete`，后两者按 `owner` 过滤。
+
+### P7b 工作目录并发租约仲裁
+
+- 新增 `workspace_lease.rs`：`WorkspaceLease` / `WorkspaceLeaseStore` / `WorkspaceLeaseGuard`，落盘 `<root>/.aw/workspace-lease.json`。
+  - 原子 `create_new(true)` 抢占，避免双进程同时拿到所有权；
+  - TTL（默认 60s，`AW_ACP_LEASE_TTL`）+ 心跳续期（每 TTL/3），异常退出后过期自动接管；
+  - 同 `owner` 重入（保留 token，刷新 session_id 与过期时间）；
+  - 续期/释放均校验 token，防止误删新持有者租约；`Drop` 自动释放。
+- `acp.rs`：`initialize.clientInfo.name`（或 `AW_ACP_CLIENT_ID`）为客户端身份；`session/new` 抢占、`session/prompt` 续期、后台心跳；冲突返回 `-32009 WORKSPACE_LEASE_CONFLICT`，跨客户端 `session/load` 返回 `-32010 SESSION_OWNED_BY_OTHER_CLIENT`；`AW_ACP_NO_LEASE=1` 可关闭（仅调试）。
+
+实测（`tests/acp_restart_lease_e2e.py`，真实本地 Qwen4）：
+`client-A` 新建会话 → prompt 读 `demo.txt`（权限请求 1 次 + 参数级策略落盘、会话历史落盘）→ `client-B` 并发 `session/new` 得 `-32009`、`session/load` 得 `-32010` → `client-A` 退出释放租约 → `client-B` 抢占成功 → `client-A` 重启 `session/load` 恢复 4 条历史并追问文件名，正确答出 `demo.txt`、权限请求 0 次，全链路 PASS。原有 `acp_stdio_e2e.py` 回归 PASS。
+
+回归：`cargo test -p agent-team` **794+11+10**、`cargo test -p timeflow-ai` **78**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
+
+## 11. 尚未完成（后续迭代）
+
+- ACP 会话与桌面端 `ChatPanel` 的统一会话视图（当前桌面端走 SQLite `SessionStore`，ACP 走独立 `.aw/acp-sessions/`）。
+- 租约强制接管 / 管理员释放命令与 UI（当前仅支持过期自动接管或持有者正常退出释放）。
+- 多客户端并发编辑同一工作目录时的文件级 diff 合并策略（当前由租约保证独占，不做并发合并）。

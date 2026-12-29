@@ -64,8 +64,10 @@ mod agent_loop;
 mod approval;
 mod approval_policy;
 mod acp;
+mod acp_session;
 mod executor;
 mod dag_executor;
+mod workspace_lease;
 mod workspace_snapshot;
 
 pub use error::{TeamError, Result};
@@ -78,6 +80,10 @@ pub use approval_policy::{
     params_fingerprint,
 };
 pub use acp::{AcpConfig, serve, serve_stdio, trim_history};
+pub use acp_session::{AcpSessionRecord, AcpSessionStore};
+pub use workspace_lease::{
+    LeaseError, WorkspaceLease, WorkspaceLeaseGuard, WorkspaceLeaseStore, DEFAULT_LEASE_TTL_SECS,
+};
 pub use dag_executor::{
     DagExecutionOptions, DagReviewer, EventSink, OrchestratorReviewer, TaskExecutionRecord,
     build_request as build_dag_task_request, build_task_prompt,

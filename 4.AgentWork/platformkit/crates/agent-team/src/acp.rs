@@ -6,7 +6,10 @@
 //   client → server: session/request_permission 的响应（outcome.selected.optionId）
 //
 // 常驻语义：进程内维持多个 session 的对话历史（LlmMessage），跨多次 session/prompt
-// 复用上下文；工具审批经 ApprovalPolicyStore 优先匹配持久化规则，未命中才向客户端请求权限。
+// 复用上下文；会话历史落盘 <root>/.aw/acp-sessions/<sessionId>.json，支持进程重启后
+// 通过 session/load 恢复；工具审批经 ApprovalPolicyStore 优先匹配持久化规则，未命中才向客户端请求权限。
+// 工作目录采用单例租约（<root>/.aw/workspace-lease.json），多客户端并发编辑时由先到者持有，
+// 同 owner 可重入，其他 owner 收到 WORKSPACE_LEASE_CONFLICT，租约过期后自动接管。
 //
 // 语义边界：ACP 桥是 AW 的常驻会话接入面（如编辑器 / 客户端直连本地 Qwen4），
 // 不引入第二个协调者；任务派单与 L0 写权威仍归 TK/PM。
@@ -14,13 +17,15 @@
 use crate::agent_loop::{AgentLoop, AgentLoopConfig, CancelToken};
 use crate::approval::{ApprovalDecision, ApprovalRequest, ToolApprover};
 use crate::approval_policy::{ApprovalPolicyStore, ApprovalScope};
+use crate::acp_session::{AcpSessionRecord, AcpSessionStore};
 use crate::error::{Result, TeamError};
+use crate::workspace_lease::{LeaseError, WorkspaceLeaseGuard, WorkspaceLeaseStore, DEFAULT_LEASE_TTL_SECS};
 use crate::stream::{StreamEvent, ToolCallStatus};
 use crate::tool_provider::{FileToolProvider, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use timeflow_ai::{LlmEngine, LlmMessage};
@@ -42,6 +47,12 @@ pub struct AcpConfig {
     pub max_history_messages: usize,
     /// 是否开启工具权限请求（关闭时跳过审批，直接执行工具）
     pub approval_enabled: bool,
+    /// 客户端标识（默认取 env AW_ACP_CLIENT_ID；initialize.clientInfo.name 可覆盖）
+    pub client_id: Option<String>,
+    /// 工作目录租约有效期（秒，默认 60）
+    pub lease_ttl_secs: u64,
+    /// 是否启用工作目录并发租约仲裁（默认开启）
+    pub enforce_workspace_lease: bool,
 }
 
 impl Default for AcpConfig {
@@ -53,6 +64,9 @@ impl Default for AcpConfig {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             max_history_messages: 24,
             approval_enabled: true,
+            client_id: std::env::var("AW_ACP_CLIENT_ID").ok(),
+            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+            enforce_workspace_lease: true,
         }
     }
 }
@@ -104,6 +118,7 @@ impl AcpDecision {
 struct AcpSession {
     history: Vec<LlmMessage>,
     cwd: PathBuf,
+    owner: String,
 }
 
 /// 裁剪历史消息：按 user 消息边界保留最近 max 条，避免切断 tool_calls ↔ tool 结果配对
@@ -129,6 +144,10 @@ struct AcpRuntime<W: AsyncWrite + Unpin + Send + 'static> {
     engine: Box<dyn LlmEngine>,
     tools: Arc<ToolRegistry>,
     policy: Arc<ApprovalPolicyStore>,
+    session_store: Arc<AcpSessionStore>,
+    lease_store: Arc<WorkspaceLeaseStore>,
+    lease: Mutex<Option<WorkspaceLeaseGuard>>,
+    client_id: Mutex<String>,
     config: AcpConfig,
     out: Arc<tokio::sync::Mutex<W>>,
     sessions: Mutex<HashMap<String, AcpSession>>,
@@ -156,6 +175,85 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
         );
     }
 
+    fn client_id(&self) -> String {
+        self.client_id.lock().unwrap().clone()
+    }
+
+    /// 抢占/重入工作目录租约；返回租约错误文本
+    fn acquire_lease(&self, session_id: &str, cwd: &Path) -> std::result::Result<(), String> {
+        if !self.config.enforce_workspace_lease {
+            return Ok(());
+        }
+        let owner = self.client_id();
+        match self.lease_store.acquire(
+            owner,
+            session_id.to_string(),
+            cwd.to_path_buf(),
+            self.config.lease_ttl_secs,
+        ) {
+            Ok(guard) => {
+                *self.lease.lock().unwrap() = Some(guard);
+                Ok(())
+            }
+            Err(LeaseError::Conflict(lease)) => Err(format!(
+                "WORKSPACE_LEASE_CONFLICT: owner={} session={} pid={}",
+                lease.owner, lease.session_id, lease.pid
+            )),
+            Err(e) => Err(format!("WORKSPACE_LEASE_ERROR: {e}")),
+        }
+    }
+
+    /// 心跳/执行前续期；租约丢失时返回错误文本
+    fn renew_lease(&self) -> std::result::Result<(), String> {
+        if !self.config.enforce_workspace_lease {
+            return Ok(());
+        }
+        let mut slot = self.lease.lock().unwrap();
+        match slot.as_mut() {
+            Some(guard) => guard.renew().map_err(|e| format!("WORKSPACE_LEASE_LOST: {e}")),
+            None => Err("WORKSPACE_LEASE_LOST: 未持有工作目录租约".to_string()),
+        }
+    }
+
+    /// 把内存会话落盘
+    fn persist_session(&self, session_id: &str) {
+        let sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get(session_id) {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut record = self
+                .session_store
+                .load(session_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    AcpSessionRecord::new(
+                        session_id.to_string(),
+                        session.cwd.clone(),
+                        session.owner.clone(),
+                    )
+                });
+            record.history = session.history.clone();
+            record.cwd = session.cwd.clone();
+            record.owner = session.owner.clone();
+            record.updated_at = now;
+            let _ = self.session_store.save(&record);
+        }
+    }
+
+    /// 后台心跳：定时续期工作目录租约
+    fn spawn_heartbeat(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let interval_secs = (self.config.lease_ttl_secs / 3).max(1);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            loop {
+                ticker.tick().await;
+                if self.renew_lease().is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     async fn handle_message(self: Arc<Self>, msg: Value, tx: OutTx) -> Result<()> {
         let id = msg.get("id").cloned();
 
@@ -175,12 +273,21 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
 
         match method.as_str() {
             "initialize" => {
+                // ACP initialize.clientInfo.name 决定会话归属与租约身份；
+                // 未携带时回退 config.client_id（AW_ACP_CLIENT_ID），再回退本机 pid。
+                let client_name = params["clientInfo"]["name"]
+                    .as_str()
+                    .or_else(|| params["clientId"].as_str())
+                    .map(str::to_string)
+                    .or_else(|| self.config.client_id.clone())
+                    .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+                *self.client_id.lock().unwrap() = client_name;
                 self.respond(
                     &tx,
                     id.unwrap_or(Value::Null),
                     json!({
                         "protocolVersion": self.config.protocol_version,
-                        "serverCapabilities": {"loadSession": false},
+                        "serverCapabilities": {"loadSession": true},
                         "serverInfo": {
                             "name": self.config.server_name,
                             "version": self.config.server_version
@@ -189,20 +296,107 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                 );
             }
             "session/new" => {
+                let req_id = id.unwrap_or(Value::Null);
+                // 会话历史落盘后可能跨进程恢复，ID 必须全局唯一（时间戳 + PID + 进程内序号）
                 let seq = self.next_session_id.fetch_add(1, Ordering::SeqCst);
-                let session_id = format!("sess_{}", seq + 1);
+                let session_id = format!(
+                    "sess_{}_{}_{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    std::process::id(),
+                    seq + 1
+                );
                 let cwd = params["cwd"]
                     .as_str()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| self.config.root.clone());
+                if let Err(msg) = self.acquire_lease(&session_id, &cwd) {
+                    self.respond_error(&tx, req_id, -32009, &msg);
+                    return Ok(());
+                }
+                let owner = self.client_id();
                 self.sessions.lock().unwrap().insert(
                     session_id.clone(),
                     AcpSession {
                         history: Vec::new(),
-                        cwd,
+                        cwd: cwd.clone(),
+                        owner: owner.clone(),
                     },
                 );
-                self.respond(&tx, id.unwrap_or(Value::Null), json!({"sessionId": session_id}));
+                let record = AcpSessionRecord::new(session_id.clone(), cwd, owner);
+                self.session_store.save(&record).map_err(|e| TeamError::Other(e.to_string()))?;
+                self.respond(&tx, req_id, json!({"sessionId": session_id}));
+            }
+            "session/load" => {
+                let req_id = id.unwrap_or(Value::Null);
+                let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
+                let Some(record) = self.session_store.load(&session_id)? else {
+                    self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND");
+                    return Ok(());
+                };
+                let owner = self.client_id();
+                if record.owner != owner {
+                    self.respond_error(
+                        &tx,
+                        req_id,
+                        -32010,
+                        &format!(
+                            "SESSION_OWNED_BY_OTHER_CLIENT: owner={} session={}",
+                            record.owner, session_id
+                        ),
+                    );
+                    return Ok(());
+                }
+                if let Err(msg) = self.acquire_lease(&session_id, &record.cwd) {
+                    self.respond_error(&tx, req_id, -32009, &msg);
+                    return Ok(());
+                }
+                let history = trim_history(record.history.clone(), self.config.max_history_messages);
+                self.sessions.lock().unwrap().insert(
+                    session_id.clone(),
+                    AcpSession {
+                        history: history.clone(),
+                        cwd: record.cwd.clone(),
+                        owner: owner.clone(),
+                    },
+                );
+                self.respond(
+                    &tx,
+                    req_id,
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": record.cwd,
+                        "historyLength": history.len()
+                    }),
+                );
+            }
+            "session/list" => {
+                let items = self
+                    .session_store
+                    .list()?
+                    .into_iter()
+                    .filter(|r| r.owner == self.client_id())
+                    .map(|r| json!({
+                        "sessionId": r.session_id,
+                        "cwd": r.cwd,
+                        "owner": r.owner,
+                        "updatedAt": r.updated_at,
+                        "historyLength": r.history.len()
+                    }))
+                    .collect::<Vec<_>>();
+                self.respond(&tx, id.unwrap_or(Value::Null), json!({"sessions": items}));
+            }
+            "session/delete" => {
+                let req_id = id.unwrap_or(Value::Null);
+                let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
+                match self.session_store.load(&session_id)? {
+                    Some(record) if record.owner == self.client_id() => {
+                        self.session_store.delete(&session_id)?;
+                        self.sessions.lock().unwrap().remove(&session_id);
+                        self.respond(&tx, req_id, json!({"deleted": true}));
+                    }
+                    Some(_) => self.respond_error(&tx, req_id, -32010, "SESSION_OWNED_BY_OTHER_CLIENT"),
+                    None => self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND"),
+                }
             }
             "session/prompt" => {
                 let Some(req_id) = id else {
@@ -211,6 +405,10 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                 let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
                 if !self.sessions.lock().unwrap().contains_key(&session_id) {
                     self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND");
+                    return Ok(());
+                }
+                if let Err(msg) = self.renew_lease() {
+                    self.respond_error(&tx, req_id, -32009, &msg);
                     return Ok(());
                 }
                 let prompt = params["prompt"]
@@ -322,6 +520,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_id) {
                     session.history = history;
                 }
+                self.persist_session(&session_id);
                 let stop_reason = if res.cancelled { "cancelled" } else { "end_turn" };
                 self.respond(&tx, req_id, json!({"stopReason": stop_reason}));
             }
@@ -480,10 +679,26 @@ where
         ApprovalPolicyStore::open(ApprovalPolicyStore::default_path(&config.root))
             .map_err(|e| TeamError::Other(e.to_string()))?,
     );
+    let session_store = Arc::new(
+        AcpSessionStore::open(AcpSessionStore::default_dir(&config.root))
+            .map_err(|e| TeamError::Other(e.to_string()))?,
+    );
+    let lease_store = Arc::new(
+        WorkspaceLeaseStore::open(WorkspaceLeaseStore::default_path(&config.root))
+            .map_err(|e| TeamError::Other(e.to_string()))?,
+    );
+    let default_client_id = config
+        .client_id
+        .clone()
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
     let runtime = Arc::new(AcpRuntime {
         engine,
         tools: Arc::new(registry),
         policy,
+        session_store,
+        lease_store,
+        lease: Mutex::new(None),
+        client_id: Mutex::new(default_client_id),
         config,
         out: Arc::new(tokio::sync::Mutex::new(writer)),
         sessions: Mutex::new(HashMap::new()),
@@ -492,6 +707,7 @@ where
         next_request_id: AtomicU64::new(1),
         next_session_id: AtomicU64::new(1),
     });
+    let heartbeat = Arc::clone(&runtime).spawn_heartbeat();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let mut lines = BufReader::new(reader);
     let mut line = String::new();
@@ -531,6 +747,8 @@ where
             }
         }
     }
+    heartbeat.abort();
+    runtime.lease.lock().unwrap().take();
     Ok(())
 }
 
