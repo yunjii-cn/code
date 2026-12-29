@@ -11,8 +11,9 @@ use tauri::Emitter;
 
 use crate::AppResult;
 use agent_team::{
-    builtin_router, builtin_templates, DagScheduler, ModelConfig, ModelRouter, ScheduleAction,
-    ScheduleEvent, Task, TaskDag, TaskState, TeamTemplate, MultiEntryRegistry, MultiEntry,
+    builtin_router, builtin_templates, DagExecutionOptions, DagScheduler, ModelConfig,
+    ModelRouter, ScheduleAction, ScheduleEvent, Task, TaskDag, TaskExecutionRecord, TaskState,
+    TeamTemplate, MultiEntryRegistry, MultiEntry,
 };
 
 /// 团队模板信息（前端展示用）
@@ -366,6 +367,8 @@ pub struct WorkflowState {
     pub requirement: Option<String>,
     /// 调度动作日志（最近 N 条）
     pub action_log: Vec<ActionLogEntry>,
+    /// 任务真实执行回执
+    pub execution_records: Vec<TaskExecutionRecord>,
 }
 
 /// 调度动作日志条目
@@ -442,6 +445,8 @@ pub struct WorkflowOverview {
     pub is_finished: bool,
     /// 调度动作日志
     pub action_log: Vec<ActionLogEntry>,
+    /// 任务真实执行回执
+    pub execution_records: Vec<TaskExecutionRecord>,
 }
 
 /// 调度动作信息（前端展示用）
@@ -632,19 +637,39 @@ fn build_overview(workflow: &WorkflowState) -> WorkflowOverview {
         progress_percent,
         is_finished,
         action_log: workflow.action_log.clone(),
+        execution_records: workflow.execution_records.clone(),
     }
 }
 
-/// 规划工作流（使用内置示例 DAG，MVP 不实际调用 LLM）
+/// 规划工作流（默认调用 Orchestrator 真实拆分，失败时回退示例 DAG）
 ///
-/// 注：W9 M3.3 D4 桌面端 MVP 阶段，使用内置示例 DAG 演示调度流程。
-/// 后续 W10+ 接入真实 LLM（Orchestrator::plan）。
+/// `use_llm = Some(false)` 可显式走内置演示 DAG。
+/// Orchestrator 使用 AW 自身已配置的 LlmEngine，不是把需求派给其他协调者。
 #[tauri::command]
 pub async fn plan_workflow(
     requirement: String,
+    use_llm: Option<bool>,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<WorkflowOverview> {
-    let dag = build_demo_dag(&requirement);
+    let mut fallback_reason: Option<String> = None;
+    let dag = if use_llm.unwrap_or(true) {
+        let cfg = state.ai_config.lock().unwrap().clone();
+        match timeflow_ai::create_engine(cfg.clone()).map_err(|e| e.to_string()) {
+            Ok(engine) => match agent_team::plan_dag(engine, &cfg.model, &requirement, 8).await {
+                Ok(dag) => dag,
+                Err(e) => {
+                    fallback_reason = Some(format!("LLM 规划失败，已回退示例 DAG：{e}"));
+                    build_demo_dag(&requirement)
+                }
+            },
+            Err(e) => {
+                fallback_reason = Some(format!("LLM 引擎不可用，已回退示例 DAG：{e}"));
+                build_demo_dag(&requirement)
+            }
+        }
+    } else {
+        build_demo_dag(&requirement)
+    };
 
     let scheduler = DagScheduler::new(dag.clone())
         .map_err(|e| crate::AppError::Other(format!("DAG 校验失败: {e}")))?;
@@ -655,17 +680,32 @@ pub async fn plan_workflow(
     workflow.workflow_id = Some(dag.workflow_id.clone());
     workflow.requirement = Some(requirement.clone());
     workflow.action_log.clear();
+    workflow.execution_records.clear();
     workflow.action_log.push(ActionLogEntry {
         timestamp: chrono::Utc::now().to_rfc3339(),
         action_type: "PlanWorkflow".to_string(),
         task_id: "-".to_string(),
         description: format!(
-            "工作流 {} 已规划（{} 个任务）：{}",
+            "工作流 {} 已规划（{} 个任务，{}）：{}",
             dag.workflow_id,
             dag.tasks.len(),
+            if use_llm.unwrap_or(true) && fallback_reason.is_none() {
+                "LLM 真实规划"
+            } else {
+                "示例 DAG"
+            },
             requirement
         ),
     });
+    if let Some(reason) = fallback_reason {
+        workflow.action_log.push(ActionLogEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            action_type: "PlanFallback".to_string(),
+            task_id: "-".to_string(),
+            description: reason.clone(),
+        });
+        tracing::warn!("{reason}");
+    }
 
     tracing::info!(
         "工作流已规划: {} ({} 个任务)",
@@ -1547,7 +1587,29 @@ pub async fn execute_project_task(
     cwd: Option<String>,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<agent_team::ExecutorResult> {
-    let kind = agent_team::ExecutorKind::parse_lossy(&executor).ok_or_else(|| {
+    let options = build_dag_options(&executor, cwd.as_deref(), &state)?;
+    let req = agent_team::ExecutorRequest {
+        kind: options.kind,
+        prompt,
+        cwd: options.cwd,
+        base_url: options.base_url,
+        model: options.model,
+        context_tokens: options.context_tokens,
+        timeout_secs: options.timeout_secs,
+        extra_env: options.extra_env,
+    };
+    agent_team::ExecutorAdapter::run(req)
+        .await
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 构造 DAG / 项目任务共用的执行选项（工作目录限制在 repo_path 内）
+fn build_dag_options(
+    executor: &str,
+    cwd: Option<&str>,
+    state: &tauri::State<'_, crate::AppState>,
+) -> AppResult<DagExecutionOptions> {
+    let kind = agent_team::ExecutorKind::parse_lossy(executor).ok_or_else(|| {
         crate::AppError::Other(format!("未知执行器: {executor}（支持 claude / opencode / codex）"))
     })?;
     let cfg = state.ai_config.lock().unwrap().clone();
@@ -1559,7 +1621,7 @@ pub async fn execute_project_task(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::env::temp_dir());
     let work_dir = match cwd {
-        Some(path) => agent_team::ensure_within_root(&root, std::path::Path::new(&path))
+        Some(path) => agent_team::ensure_within_root(&root, std::path::Path::new(path))
             .map_err(|e| crate::AppError::Other(e.to_string()))?,
         None => root.clone(),
     };
@@ -1569,19 +1631,69 @@ pub async fn execute_project_task(
         let path = ensure_opencode_config(&cfg.base_url, &cfg.model)?;
         extra_env.insert("OPENCODE_CONFIG".to_string(), path.to_string_lossy().to_string());
     }
-    let req = agent_team::ExecutorRequest {
+    Ok(DagExecutionOptions {
         kind,
-        prompt,
         cwd: work_dir,
         base_url: cfg.base_url,
         model: cfg.model,
         context_tokens: 32768,
         timeout_secs: 600,
         extra_env,
+    })
+}
+
+/// 推进一步 DAG 调度，用内部执行后端真实执行所有就绪任务并回写状态机
+#[tauri::command]
+pub async fn execute_workflow_step(
+    executor: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<WorkflowOverview> {
+    let options = build_dag_options(&executor, None, &state)?;
+
+    // 短暂持锁取出 scheduler，执行期不阻塞其他只读命令，结束无论成败都放回
+    let mut scheduler = {
+        let mut workflow = state.team.workflow.lock().unwrap();
+        workflow
+            .scheduler
+            .take()
+            .ok_or_else(|| crate::AppError::Other("未规划工作流，请先调用 plan_workflow".to_string()))?
     };
-    agent_team::ExecutorAdapter::run(req)
+
+    let records = agent_team::execute_dag_step(&mut scheduler, &options)
         .await
-        .map_err(|e| crate::AppError::Other(e.to_string()))
+        .map_err(|e| {
+            state.team.workflow.lock().unwrap().scheduler = Some(scheduler.clone());
+            crate::AppError::Other(format!("DAG 执行失败: {e}"))
+        })?;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut workflow = state.team.workflow.lock().unwrap();
+    workflow.scheduler = Some(scheduler);
+    for rec in &records {
+        workflow.action_log.push(ActionLogEntry {
+            timestamp: now.clone(),
+            action_type: "ExecuteTask".to_string(),
+            task_id: rec.task_id.clone(),
+            description: format!(
+                "任务 '{}' 经 {} 执行：{}（{}ms，退出码 {:?}）",
+                rec.title,
+                rec.kind,
+                rec.transition,
+                rec.elapsed_ms,
+                rec.exit_code
+            ),
+        });
+    }
+    workflow.execution_records.extend(records);
+    if workflow.execution_records.len() > 50 {
+        let drain = workflow.execution_records.len() - 50;
+        workflow.execution_records.drain(0..drain);
+    }
+    if workflow.action_log.len() > 50 {
+        let drain = workflow.action_log.len() - 50;
+        workflow.action_log.drain(0..drain);
+    }
+    Ok(build_overview(&workflow))
 }
 
 /// 流式推送任务执行进度

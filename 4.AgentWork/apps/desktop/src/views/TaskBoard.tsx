@@ -8,8 +8,8 @@
 //   4. 调度控制台（step / 报告事件 / 重置）
 //   5. 调度动作日志
 //
-// DAG 调度为演示骨架；真实项目开发任务通过「内部执行后端」调用
-// ExecutorAdapter（Claude Code / OpenCode / Codex）执行。
+// 真实 LLM 规划由 Orchestrator 完成；就绪任务经 DagExecutor 交给内部执行后端
+// ExecutorAdapter（Claude Code / OpenCode / Codex）执行并回写状态机。
 
 import { useEffect, useState, useCallback } from "react";
 import {
@@ -39,6 +39,7 @@ import {
   reportTaskFailed,
   resetWorkflow,
   executeProjectTask,
+  executeWorkflowStep,
   type ExecutorResult,
   type WorkflowOverview,
   type ScheduleActionInfo,
@@ -86,6 +87,7 @@ export default function TaskBoard() {
   // 需求输入
   const [requirement, setRequirement] = useState("添加一个健康检查接口 /api/health");
   const [planning, setPlanning] = useState(false);
+  const [useLlm, setUseLlm] = useState(true);
 
   // 最近一次调度动作
   const [lastActions, setLastActions] = useState<ScheduleActionInfo[]>([]);
@@ -94,6 +96,7 @@ export default function TaskBoard() {
   const [executor, setExecutor] = useState<"claude" | "opencode" | "codex">("claude");
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState<ExecutorResult | null>(null);
+  const [stepExecuting, setStepExecuting] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -122,7 +125,7 @@ export default function TaskBoard() {
     try {
       setPlanning(true);
       setLastActions([]);
-      const data = await planWorkflow(requirement.trim());
+      const data = await planWorkflow(requirement.trim(), useLlm);
       setOverview(data);
       showMessage(
         "success",
@@ -150,6 +153,28 @@ export default function TaskBoard() {
       showMessage("error", String(err));
     } finally {
       setExecuting(false);
+    }
+  }
+
+  async function handleExecuteStep() {
+    if (stepExecuting || !overview) return;
+    try {
+      setStepExecuting(true);
+      const data = await executeWorkflowStep(executor);
+      setOverview(data);
+      const last = data.execution_records.slice(-1)[0];
+      if (!last) {
+        showMessage("info", "当前没有就绪任务");
+      } else {
+        showMessage(
+          last.success ? "success" : "error",
+          `DAG 执行：${last.title} → ${last.transition}（${last.elapsed_ms}ms）`
+        );
+      }
+    } catch (err) {
+      showMessage("error", String(err));
+    } finally {
+      setStepExecuting(false);
     }
   }
 
@@ -347,7 +372,16 @@ export default function TaskBoard() {
                 <span>{planning ? t("task.planningWithProgress") : t("task.planning")}</span>
               </button>
             </div>
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex items-center gap-2 pt-1 flex-wrap">
+              <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useLlm}
+                  onChange={(e) => setUseLlm(e.target.checked)}
+                  className="accent-brand-500"
+                />
+                真实 LLM 规划
+              </label>
               <span className="text-xs text-zinc-500">内部执行后端</span>
               <select
                 value={executor}
@@ -361,6 +395,19 @@ export default function TaskBoard() {
                 <option value="codex">Codex</option>
               </select>
               <button
+                onClick={handleExecuteStep}
+                disabled={stepExecuting || !overview || overview.is_finished}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-700 hover:bg-brand-600 disabled:opacity-50 transition-colors text-xs"
+                title="执行 DAG 中所有就绪任务并回写状态机"
+              >
+                {stepExecuting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                <span>执行就绪任务</span>
+              </button>
+              <button
                 onClick={handleExecute}
                 disabled={executing || !requirement.trim()}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 disabled:opacity-50 transition-colors text-xs"
@@ -372,14 +419,35 @@ export default function TaskBoard() {
                 )}
                 <span>执行当前需求</span>
               </button>
-              <span className="text-xs text-zinc-600">
-                DAG 为演示骨架，真实执行走内部执行器适配层
-              </span>
             </div>
             {execResult && (
               <pre className="max-h-48 overflow-auto rounded-lg bg-zinc-950 border border-zinc-800 p-3 text-xs text-zinc-300 whitespace-pre-wrap">
                 {execResult.output.slice(0, 6000)}
               </pre>
+            )}
+            {overview && overview.execution_records.length > 0 && (
+              <div className="space-y-2">
+                <span className="text-xs text-zinc-500">DAG 任务执行回执</span>
+                {overview.execution_records.slice(-5).map((rec, idx) => (
+                  <div
+                    key={`${rec.task_id}-${idx}`}
+                    className="rounded-lg bg-zinc-950 border border-zinc-800 p-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={rec.success ? "text-green-400" : "text-red-400"}>
+                        {rec.success ? "✓" : "✗"}
+                      </span>
+                      <span className="text-zinc-300">{rec.title}</span>
+                      <span className="text-zinc-600">{rec.kind}</span>
+                      <span className="text-zinc-500">{rec.transition}</span>
+                      <span className="text-zinc-600 ml-auto">{rec.elapsed_ms}ms</span>
+                    </div>
+                    <pre className="text-zinc-500 whitespace-pre-wrap max-h-28 overflow-auto">
+                      {rec.output.slice(0, 2000)}
+                    </pre>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </section>

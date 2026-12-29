@@ -161,6 +161,7 @@ pub fn run() {
             commands::team::execute_team_task,
             // 工作流管理命令（W9 M3.3 D4）
             commands::team::plan_workflow,
+            commands::team::execute_workflow_step,
             commands::team::get_current_workflow,
             commands::team::step_workflow,
             commands::team::report_task_completed,

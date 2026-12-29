@@ -420,6 +420,19 @@ export interface ActionLogEntry {
   description: string;
 }
 
+/** 任务执行回执 */
+export interface TaskExecutionRecord {
+  task_id: string;
+  title: string;
+  assignee: string;
+  kind: string;
+  success: boolean;
+  exit_code: number | null;
+  elapsed_ms: number;
+  transition: string;
+  output: string;
+}
+
 /** 工作流概览 */
 export interface WorkflowOverview {
   workflow_id: string | null;
@@ -430,6 +443,7 @@ export interface WorkflowOverview {
   progress_percent: number;
   is_finished: boolean;
   action_log: ActionLogEntry[];
+  execution_records: TaskExecutionRecord[];
 }
 
 /** 调度动作信息 */
@@ -444,9 +458,17 @@ export interface ScheduleActionInfo {
 }
 
 export async function planWorkflow(
-  requirement: string
+  requirement: string,
+  useLlm = true
 ): Promise<WorkflowOverview> {
-  return invoke<WorkflowOverview>("plan_workflow", { requirement });
+  return invoke<WorkflowOverview>("plan_workflow", { requirement, useLlm });
+}
+
+/** 推进一步 DAG 调度并用内部执行后端真实执行就绪任务 */
+export async function executeWorkflowStep(
+  executor: string
+): Promise<WorkflowOverview> {
+  return invoke<WorkflowOverview>("execute_workflow_step", { executor });
 }
 
 export async function getCurrentWorkflow(): Promise<WorkflowOverview> {

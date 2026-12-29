@@ -62,9 +62,16 @@ mod security;
 mod multi_entry;
 mod agent_loop;
 mod executor;
+mod dag_executor;
 
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, EventEmitter};
+pub use dag_executor::{
+    DagExecutionOptions, TaskExecutionRecord,
+    build_request as build_dag_task_request, build_task_prompt,
+    execute_step as execute_dag_step, execute_step_with as execute_dag_step_with,
+    plan_dag,
+};
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,
     ensure_within_root, find_executable,

@@ -6,8 +6,8 @@
 
 | 层 | 模块 | 状态 |
 |---|---|---|
-| L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（DAG 展示仍为演示骨架） |
-| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | 本轮未改，仍为骨架 |
+| L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执） |
+| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发（`dag_executor.rs`）；`Coder` 落盘仍待后续 |
 | **L2 自主执行层** | `agent-team/src/agent_loop.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 会话落盘 |
 | **L1 协议与工具** | `timeflow-ai/src/tools.rs`、`llm.rs`、`tool_provider.rs`（扩展） | **补齐**：OpenAI function-calling、SSE 流式解析、工具 schema 暴露 |
 | **L1 内部执行后端** | `agent-team/src/executor.rs`（新增） | **补齐**：Claude Code / OpenCode / Codex 适配器 |
@@ -37,8 +37,25 @@
 - **Windows `.cmd` 启动**：`where claude` 同时返回无扩展名脚本与 `claude.cmd`，`CreateProcess` 对二者均报 os error 193。`resolve_launcher()` 优先按 `exe > cmd/bat > 无扩展名` 选路径，并从 `.cmd` 内容解析出真实 `claude.exe` 或 `node + *.js`，无法解析才回退 `cmd.exe /D /S /C`。
 - **Claude Code 端点**：`ANTHROPIC_BASE_URL` 不带 `/v1`，需 `CLAUDE_CODE_SIMPLE=1` 与 32K 上下文；OpenCode 钉死 `1.19.6` V1 配置，输入上限 28672 才触发压缩。
 
-## 5. 尚未完成（后续迭代）
+## 5. P2：真实 DAG 规划与执行分发（2026-12-29 续）
 
-- `plan_workflow` / `step_workflow` / `StreamEvent::Done` 的 DAG 自动派发仍为演示骨架；下一阶段把 `Orchestrator` 真实规划与 `ExecutorAdapter` 接到 `DagScheduler` 的 `AssignTask` 动作上。
+在 `agent-team/src/dag_executor.rs` 新增规划与分发粘合层，调度逻辑保持纯逻辑、执行器通过闭包注入：
+
+| 接口 | 作用 |
+|---|---|
+| `plan_dag(engine, model, requirement, max_tasks)` | 用 AW 已配置的 `LlmEngine` 驱动 `Orchestrator` 输出结构化 `TaskDag` |
+| `build_task_prompt` / `build_request` | 把需求、任务说明、验收标准、工作目录与失败反馈组装成执行提示词 |
+| `execute_step_with` / `execute_step` | `scheduler.step()` → 对 `AssignTask` / `RetryTask` 调 `ExecutorAdapter::run` → `TaskCompleted` → `TaskMerged`（或 `TaskFailed`），产出 `TaskExecutionRecord` |
+
+桌面端接线：
+- `plan_workflow(requirement, use_llm)`：默认走真实 LLM 规划，失败时把原因写入 `action_log` 并回退 `build_demo_dag`（UI 不中断）；`use_llm=false` 显式演示。
+- `execute_workflow_step(executor)`：执行所有就绪任务并回写状态机；`WorkflowState` / `WorkflowOverview` 新增 `execution_records`（最近 50 条），`TaskBoard.tsx` 新增「真实 LLM 规划」开关、「执行就绪任务」按钮与执行回执卡片。
+- `execute_project_task` 与 `execute_workflow_step` 共用 `build_dag_options`，工作目录统一限制在 `repo_path` 内。
+
+实测：`cargo run -p agent-team --example dag_executor_strata`（Qwen4 规划 + Claude Code 内部后端）→ **规划 3591 ms / 执行 13497 ms / 总 17089 ms**，DAG `progress=(1,1)`、`Merged`，正确生成 `hello.txt="ok"` 与 `check.py`。注意 32K 下 Qwen4 倾向把小需求合并为 1 个任务，复杂需求仍建议拆得更明确。`cargo test -p agent-team` 771+11+10 全过，`cargo test -p timeflow-ai` 78 全过，`npm run build`（`apps/desktop`）与关键 crate check 均通过。
+
+## 6. 尚未完成（后续迭代）
+
 - `stream_task_progress` 仍模拟状态流转；`ChatPanel` 的停止按钮只改前端状态，未中断后端 AgentLoop。
-- `timeflow-ai` 存在既有失败单测 `search::tests::test_search_database_query`（Mock 哈希 embedding 的 top-3 排序），与本轮改动无关。
+- `Coder` 产物落盘与 `Orchestrator::review` 自动验收尚未接入 DAG 状态机（当前执行成功即 `Merged`）。
+- 常驻 ACP 会话与审批 / diff 回放（P2 长期项）。
