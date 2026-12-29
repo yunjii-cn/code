@@ -31,6 +31,12 @@ pub struct WorkspaceLease {
     pub heartbeat_at: String,
     /// 过期时间（Unix 毫秒）
     pub expires_at_ms: i64,
+    /// 是否由强制接管获得（审计标记）
+    #[serde(default)]
+    pub force_taken: bool,
+    /// 强制接管原因
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_reason: Option<String>,
 }
 
 impl WorkspaceLease {
@@ -161,6 +167,8 @@ impl WorkspaceLeaseStore {
                         acquired_at: now.clone(),
                         heartbeat_at: now,
                         expires_at_ms: now_ms() + (ttl_secs as i64) * 1000,
+                        force_taken: false,
+                        force_reason: None,
                     };
                     let text = serde_json::to_string_pretty(&lease).map_err(|e| {
                         LeaseError::Io(TeamError::Config(format!("序列化租约失败: {e}")))
@@ -175,6 +183,7 @@ impl WorkspaceLeaseStore {
                         store: self.clone(),
                         lease,
                         ttl_secs,
+                        detached: false,
                     });
                 }
                 Err(_) => {}
@@ -204,6 +213,7 @@ impl WorkspaceLeaseStore {
                     store: self.clone(),
                     lease: renewed,
                     ttl_secs,
+                    detached: false,
                 });
             }
             return Err(LeaseError::Conflict(existing));
@@ -211,6 +221,45 @@ impl WorkspaceLeaseStore {
         Err(LeaseError::Io(TeamError::Config(
             "工作目录租约抢占失败，请重试".to_string(),
         )))
+    }
+
+    /// 管理员强制接管：先记录并清理旧租约，再抢占（带审计原因）
+    pub fn force_takeover(
+        &self,
+        owner: String,
+        session_id: String,
+        cwd: PathBuf,
+        ttl_secs: u64,
+        reason: Option<String>,
+    ) -> Result<WorkspaceLeaseGuard, LeaseError> {
+        if let Some(old) = self.current()? {
+            if self.current()?.map(|l| l.token) == Some(old.token.clone()) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            // 强制接管写入独立审计日志，便于事后追溯
+            let audit = self.path.with_file_name("workspace-lease-audit.jsonl");
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&audit)
+                .map_err(|e| {
+                    LeaseError::Io(TeamError::Config(format!("打开租约审计日志失败: {e}")))
+                })?;
+            let line = serde_json::json!({
+                "at": chrono::Utc::now().to_rfc3339(),
+                "action": "force_takeover",
+                "previousOwner": old.owner,
+                "previousSession": old.session_id,
+                "newOwner": owner,
+                "reason": reason,
+            });
+            let _ = writeln!(file, "{line}");
+        }
+        let mut guard = self.acquire(owner, session_id, cwd, ttl_secs)?;
+        guard.lease.force_taken = true;
+        guard.lease.force_reason = reason;
+        write_atomic(&self.path, &guard.lease)?;
+        Ok(guard)
     }
 }
 
@@ -220,6 +269,8 @@ pub struct WorkspaceLeaseGuard {
     store: WorkspaceLeaseStore,
     lease: WorkspaceLease,
     ttl_secs: u64,
+    /// 已被同 owner 的新 Guard 替代；Drop 时不得释放新租约
+    detached: bool,
 }
 
 impl WorkspaceLeaseGuard {
@@ -227,8 +278,16 @@ impl WorkspaceLeaseGuard {
         &self.lease
     }
 
-    /// 心跳续期；若租约丢失或已被其他 token 接管则返回 Lost
+    /// 标记本 Guard 已被替代，Drop 时不释放租约
+    pub fn detach(&mut self) {
+        self.detached = true;
+    }
+
+    /// 心跳续期；若租约丢失、已 detach 或已被其他 token 接管则返回 Lost
     pub fn renew(&mut self) -> Result<(), LeaseError> {
+        if self.detached {
+            return Err(LeaseError::Lost);
+        }
         let Some(current) = self.store.current()? else {
             return Err(LeaseError::Lost);
         };
@@ -241,8 +300,11 @@ impl WorkspaceLeaseGuard {
         Ok(())
     }
 
-    /// 显式释放（仅当仍是本 token 持有者）
+    /// 显式释放（仅当仍是本 token 持有者且未被替代）
     pub fn release(&self) {
+        if self.detached {
+            return;
+        }
         if let Ok(Some(current)) = self.store.current() {
             if current.token == self.lease.token {
                 let _ = std::fs::remove_file(&self.store.path);
@@ -289,7 +351,17 @@ mod tests {
 
         guard2.release();
         assert!(store.current().unwrap().is_none());
+        // 模拟 ACP 用同 token 重入 Guard 替换旧 Guard：旧 Guard 被 detach 后不应删除新租约
+        let mut guard3 = store
+            .acquire("client-A".into(), "sess_4".into(), dir.path().into(), 60)
+            .unwrap();
+        guard2.detach();
+        drop(guard2);
+        assert!(store.current().unwrap().is_some());
+        assert!(guard3.renew().is_ok());
         assert!(matches!(guard.renew(), Err(LeaseError::Lost)));
+
+        guard3.release();
 
         // 释放后 client-B 可抢占
         let guard_b = store
@@ -313,5 +385,27 @@ mod tests {
             .acquire("client-B".into(), "sess_2".into(), dir.path().into(), 60)
             .unwrap();
         assert_eq!(takeover.lease().owner, "client-B");
+    }
+
+    #[test]
+    fn force_takeover_records_audit_and_invalidates_old_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkspaceLeaseStore::open(WorkspaceLeaseStore::default_path(dir.path())).unwrap();
+        let mut old = store
+            .acquire("client-A".into(), "sess_1".into(), dir.path().into(), 60)
+            .unwrap();
+        let new = store
+            .force_takeover(
+                "client-B".into(),
+                "sess_2".into(),
+                dir.path().into(),
+                60,
+                Some("用户手动释放卡死会话".into()),
+            )
+            .unwrap();
+        assert_eq!(new.lease().owner, "client-B");
+        assert!(new.lease().force_taken);
+        assert_eq!(new.lease().force_reason.as_deref(), Some("用户手动释放卡死会话"));
+        assert!(matches!(old.renew(), Err(LeaseError::Lost)));
     }
 }

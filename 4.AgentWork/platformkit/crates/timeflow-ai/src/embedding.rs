@@ -281,8 +281,12 @@ impl EmbeddingIndex {
             .map(|(id, emb)| (id.clone(), cosine_similarity(query, emb)))
             .collect();
 
-        // 按相似度降序
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // 按相似度降序；同分时按 snapshot_id 升序打破平局，避免 HashMap 随机迭代顺序导致结果不稳定
+        scores.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scores.truncate(k);
         scores
     }

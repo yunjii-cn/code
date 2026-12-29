@@ -2184,3 +2184,147 @@ pub async fn unregister_multi_entry(
     state.multi_entry.lock().unwrap().unregister(&id);
     Ok(())
 }
+
+// ===== ACP 常驻会话视图与工作目录租约管理（与独立 ACP 进程共享 <root>/.aw/） =====
+
+/// ACP 会话摘要（桌面端只读展示）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSummary {
+    pub session_id: String,
+    pub cwd: String,
+    pub owner: String,
+    pub updated_at: String,
+    pub history_length: usize,
+}
+
+/// 会话历史中的一条消息（前端展示用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpMessageView {
+    pub role: String,
+    pub content: String,
+}
+
+fn aw_root(state: &tauri::State<'_, crate::AppState>) -> std::path::PathBuf {
+    state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir())
+}
+
+/// 列出当前工作目录下的 ACP 常驻会话（含其他客户端进程创建的会话）
+#[tauri::command]
+pub async fn list_acp_sessions(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Vec<AcpSessionSummary>> {
+    let store = agent_team::AcpSessionStore::open(agent_team::AcpSessionStore::default_dir(
+        aw_root(&state),
+    ))
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(store
+        .list()
+        .map_err(|e| crate::AppError::Other(e.to_string()))?
+        .into_iter()
+        .map(|r| AcpSessionSummary {
+            session_id: r.session_id,
+            cwd: r.cwd.to_string_lossy().to_string(),
+            owner: r.owner,
+            updated_at: r.updated_at,
+            history_length: r.history.len(),
+        })
+        .collect())
+}
+
+/// 读取某个 ACP 会话的历史消息
+#[tauri::command]
+pub async fn get_acp_session_history(
+    session_id: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Vec<AcpMessageView>> {
+    let store = agent_team::AcpSessionStore::open(agent_team::AcpSessionStore::default_dir(
+        aw_root(&state),
+    ))
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    let record = store
+        .load(&session_id)
+        .map_err(|e| crate::AppError::Other(e.to_string()))?
+        .ok_or_else(|| crate::AppError::Other(format!("ACP 会话不存在: {session_id}")))?;
+    Ok(record
+        .history
+        .into_iter()
+        .map(|m| AcpMessageView {
+            role: m.role,
+            content: m.content,
+        })
+        .collect())
+}
+
+/// 删除某个 ACP 会话记录
+#[tauri::command]
+pub async fn delete_acp_session(
+    session_id: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    let store = agent_team::AcpSessionStore::open(agent_team::AcpSessionStore::default_dir(
+        aw_root(&state),
+    ))
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    store
+        .delete(&session_id)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 查看当前工作目录租约持有者（无租约返回 null）
+#[tauri::command]
+pub async fn get_workspace_lease(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Option<agent_team::WorkspaceLease>> {
+    let store = agent_team::WorkspaceLeaseStore::open(agent_team::WorkspaceLeaseStore::default_path(
+        aw_root(&state),
+    ))
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    store
+        .current()
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 管理员强制释放工作目录租约（需 confirm=true；写入审计日志）
+#[tauri::command]
+pub async fn release_workspace_lease(
+    confirm: bool,
+    reason: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    if !confirm {
+        return Err(crate::AppError::Other(
+            "强制释放租约需要显式确认（confirm=true）".to_string(),
+        ));
+    }
+    let root = aw_root(&state);
+    let store = agent_team::WorkspaceLeaseStore::open(agent_team::WorkspaceLeaseStore::default_path(
+        &root,
+    ))
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    if store
+        .current()
+        .map_err(|e| crate::AppError::Other(e.to_string()))?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    // 先以审计身份强制接管，再立即释放，让其他客户端可重新抢占
+    let guard = store
+        .force_takeover(
+            "aw-desktop-admin".to_string(),
+            "manual-release".to_string(),
+            root,
+            agent_team::DEFAULT_LEASE_TTL_SECS,
+            reason,
+        )
+        .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    guard.release();
+    Ok(true)
+}

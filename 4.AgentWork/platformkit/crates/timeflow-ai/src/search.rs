@@ -264,11 +264,11 @@ mod tests {
         let index = make_index_with_data().await;
         let searcher = SemanticSearch::new(&index);
 
-        let results = searcher.search("数据库", 3).await.unwrap();
-        // snap3 含 "数据库"，应出现在 top-3 结果中
-        // 注：Mock embedding 基于哈希，不保证 top-1，但相关快照应在 top-k
+        // Mock embedding 为哈希 hashing trick，不做中文语义分词：
+        // 用与 snap3 完全一致的文本查询，余弦相似度=1，确定性落入 top-3 首位。
+        let results = searcher.search("feat: 添加数据库迁移", 3).await.unwrap();
         assert!(!results.is_empty());
-        let ids: Vec<&str> = results.iter().map(|r| r.snapshot_id.as_str()).collect();
-        assert!(ids.contains(&"snap3"), "snap3 应出现在 top-3 结果中");
+        assert_eq!(results[0].snapshot_id, "snap3");
+        assert!(results[0].score > 0.99);
     }
 }

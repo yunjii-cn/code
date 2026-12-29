@@ -24,9 +24,9 @@ use crate::stream::{StreamEvent, ToolCallStatus};
 use crate::tool_provider::{FileToolProvider, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use timeflow_ai::{LlmEngine, LlmMessage};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -152,12 +152,71 @@ struct AcpRuntime<W: AsyncWrite + Unpin + Send + 'static> {
     out: Arc<tokio::sync::Mutex<W>>,
     sessions: Mutex<HashMap<String, AcpSession>>,
     cancels: Mutex<HashMap<String, CancelToken>>,
+    /// 正在执行 prompt 的会话（同一会话串行，不同会话可并发）
+    active_prompts: Mutex<HashSet<String>>,
+    /// 未决权限请求（request_id → 决策发送者）
     pending_permissions: Mutex<HashMap<u64, oneshot::Sender<AcpDecision>>>,
+    /// 会话 → 其未决权限请求 ID，便于 cancel / 结束时清理
+    permission_owners: Mutex<HashMap<String, Vec<u64>>>,
+    initialized: AtomicBool,
     next_request_id: AtomicU64,
     next_session_id: AtomicU64,
 }
 
 type OutTx = mpsc::UnboundedSender<String>;
+
+/// JSON-RPC 错误码（ACP 标准范围 -32000 ~ -32099 为服务端自定义）
+pub const ERR_SESSION_NOT_FOUND: i64 = -32002;
+pub const ERR_SESSION_BUSY: i64 = -32008;
+pub const ERR_LEASE_CONFLICT: i64 = -32009;
+pub const ERR_SESSION_OWNER: i64 = -32010;
+pub const ERR_CLIENT_ID_MISMATCH: i64 = -32007;
+pub const ERR_INVALID_CWD: i64 = -32006;
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+
+/// 词法规范化路径（不访问文件系统），用于越界判断
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                // 绝对路径在根目录处截断多余的 `..`，相对路径保留
+                if !out.pop() && !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 判断 candidate 是否位于 root 之内（允许相对路径与 `..`，拒绝逃逸）
+fn within_root(root: &Path, candidate: &Path) -> bool {
+    let root_n = normalize_lexical(root);
+    let cand_n = if candidate.is_absolute() {
+        normalize_lexical(candidate)
+    } else {
+        normalize_lexical(&root_n.join(candidate))
+    };
+    cand_n.starts_with(&root_n)
+}
+
+/// 校验客户端标识（防路径/日志注入）
+fn validate_client_id(raw: &str) -> std::result::Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned.len() > 64 {
+        return Err("CLIENT_ID_INVALID: 长度须为 1~64".to_string());
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err("CLIENT_ID_INVALID: 仅允许字母数字与 _ - .".to_string());
+    }
+    Ok(cleaned.to_string())
+}
 
 impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
     fn send_jsonrpc(&self, tx: &OutTx, value: Value) {
@@ -169,9 +228,24 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
     }
 
     fn respond_error(&self, tx: &OutTx, id: Value, code: i64, message: &str) {
+        self.respond_error_data(tx, id, code, message, Value::Null);
+    }
+
+    /// 结构化错误：error.data 携带机器可读的错误名与上下文
+    fn respond_error_data(&self, tx: &OutTx, id: Value, code: i64, message: &str, data: Value) {
+        let name = message
+            .split(':')
+            .next()
+            .unwrap_or(message)
+            .trim()
+            .to_string();
+        let mut data = if data.is_null() { json!({}) } else { data };
+        if data.get("code").is_none() {
+            data["code"] = json!(name);
+        }
         self.send_jsonrpc(
             tx,
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}}),
         );
     }
 
@@ -179,8 +253,12 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
         self.client_id.lock().unwrap().clone()
     }
 
-    /// 抢占/重入工作目录租约；返回租约错误文本
-    fn acquire_lease(&self, session_id: &str, cwd: &Path) -> std::result::Result<(), String> {
+    /// 抢占/重入工作目录租约；冲突返回结构化错误供客户端程序化处理
+    fn acquire_lease(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+    ) -> std::result::Result<(), (i64, String, Value)> {
         if !self.config.enforce_workspace_lease {
             return Ok(());
         }
@@ -192,26 +270,69 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
             self.config.lease_ttl_secs,
         ) {
             Ok(guard) => {
-                *self.lease.lock().unwrap() = Some(guard);
+                // 同 owner 重入会复用 token，必须先 detach 旧 Guard，否则旧 Guard 的 Drop 会删掉新租约
+                let mut slot = self.lease.lock().unwrap();
+                if let Some(old) = slot.as_mut() {
+                    old.detach();
+                }
+                *slot = Some(guard);
                 Ok(())
             }
-            Err(LeaseError::Conflict(lease)) => Err(format!(
-                "WORKSPACE_LEASE_CONFLICT: owner={} session={} pid={}",
-                lease.owner, lease.session_id, lease.pid
+            Err(LeaseError::Conflict(lease)) => Err((
+                ERR_LEASE_CONFLICT,
+                format!(
+                    "WORKSPACE_LEASE_CONFLICT: owner={} session={} pid={}",
+                    lease.owner, lease.session_id, lease.pid
+                ),
+                json!({
+                    "code": "WORKSPACE_LEASE_CONFLICT",
+                    "owner": lease.owner,
+                    "sessionId": lease.session_id,
+                    "pid": lease.pid,
+                    "expiresAtMs": lease.expires_at_ms
+                }),
             )),
-            Err(e) => Err(format!("WORKSPACE_LEASE_ERROR: {e}")),
+            Err(e) => Err((
+                ERR_LEASE_CONFLICT,
+                format!("WORKSPACE_LEASE_ERROR: {e}"),
+                json!({"code": "WORKSPACE_LEASE_ERROR"}),
+            )),
         }
     }
 
-    /// 心跳/执行前续期；租约丢失时返回错误文本
-    fn renew_lease(&self) -> std::result::Result<(), String> {
+    /// 心跳/执行前续期；租约丢失时返回结构化错误
+    fn renew_lease(&self) -> std::result::Result<(), (i64, String, Value)> {
         if !self.config.enforce_workspace_lease {
             return Ok(());
         }
         let mut slot = self.lease.lock().unwrap();
         match slot.as_mut() {
-            Some(guard) => guard.renew().map_err(|e| format!("WORKSPACE_LEASE_LOST: {e}")),
-            None => Err("WORKSPACE_LEASE_LOST: 未持有工作目录租约".to_string()),
+            Some(guard) => guard.renew().map_err(|e| {
+                (
+                    ERR_LEASE_CONFLICT,
+                    format!("WORKSPACE_LEASE_LOST: {e}"),
+                    json!({"code": "WORKSPACE_LEASE_LOST"}),
+                )
+            }),
+            None => Err((
+                ERR_LEASE_CONFLICT,
+                "WORKSPACE_LEASE_LOST: 未持有工作目录租约".to_string(),
+                json!({"code": "WORKSPACE_LEASE_LOST"}),
+            )),
+        }
+    }
+
+    /// 清理某会话全部未决权限请求（cancel / prompt 结束 / 异常时调用）
+    fn clear_session_permissions(&self, session_id: &str) {
+        let ids = self
+            .permission_owners
+            .lock()
+            .unwrap()
+            .remove(session_id)
+            .unwrap_or_default();
+        let mut pending = self.pending_permissions.lock().unwrap();
+        for id in ids {
+            pending.remove(&id);
         }
     }
 
@@ -261,6 +382,9 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
         if msg.get("method").is_none() {
             if let Some(n) = id.as_ref().and_then(|v| v.as_u64()) {
                 let sender = self.pending_permissions.lock().unwrap().remove(&n);
+                for owners in self.permission_owners.lock().unwrap().values_mut() {
+                    owners.retain(|v| *v != n);
+                }
                 if let Some(sender) = sender {
                     let _ = sender.send(AcpDecision::from_client_value(&msg));
                 }
@@ -273,18 +397,43 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
 
         match method.as_str() {
             "initialize" => {
+                let req_id = id.unwrap_or(Value::Null);
                 // ACP initialize.clientInfo.name 决定会话归属与租约身份；
                 // 未携带时回退 config.client_id（AW_ACP_CLIENT_ID），再回退本机 pid。
-                let client_name = params["clientInfo"]["name"]
+                let raw = params["clientInfo"]["name"]
                     .as_str()
                     .or_else(|| params["clientId"].as_str())
                     .map(str::to_string)
                     .or_else(|| self.config.client_id.clone())
                     .unwrap_or_else(|| format!("pid-{}", std::process::id()));
-                *self.client_id.lock().unwrap() = client_name;
+                let client_name = match validate_client_id(&raw) {
+                    Ok(name) => name,
+                    Err(msg) => {
+                        self.respond_error(&tx, req_id, ERR_INVALID_PARAMS, &msg);
+                        return Ok(());
+                    }
+                };
+                // 已初始化后不允许静默切换身份，否则会制造跨 owner 的孤儿会话
+                let mut current = self.client_id.lock().unwrap();
+                if self.initialized.load(Ordering::SeqCst) && *current != client_name {
+                    self.respond_error_data(
+                        &tx,
+                        req_id,
+                        ERR_CLIENT_ID_MISMATCH,
+                        &format!(
+                            "CLIENT_ID_MISMATCH: current={} requested={}",
+                            *current, client_name
+                        ),
+                        json!({"code": "CLIENT_ID_MISMATCH", "current": *current, "requested": client_name}),
+                    );
+                    return Ok(());
+                }
+                *current = client_name;
+                drop(current);
+                self.initialized.store(true, Ordering::SeqCst);
                 self.respond(
                     &tx,
-                    id.unwrap_or(Value::Null),
+                    req_id,
                     json!({
                         "protocolVersion": self.config.protocol_version,
                         "serverCapabilities": {"loadSession": true},
@@ -309,8 +458,19 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     .as_str()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| self.config.root.clone());
-                if let Err(msg) = self.acquire_lease(&session_id, &cwd) {
-                    self.respond_error(&tx, req_id, -32009, &msg);
+                // 防止通过 cwd 把 .aw/workspace-lease.json 写到 root 之外
+                if !within_root(&self.config.root, &cwd) {
+                    self.respond_error_data(
+                        &tx,
+                        req_id,
+                        ERR_INVALID_CWD,
+                        &format!("INVALID_CWD: {} 位于工作目录根之外", cwd.display()),
+                        json!({"code": "INVALID_CWD", "cwd": cwd, "root": self.config.root}),
+                    );
+                    return Ok(());
+                }
+                if let Err((code, msg, data)) = self.acquire_lease(&session_id, &cwd) {
+                    self.respond_error_data(&tx, req_id, code, &msg, data);
                     return Ok(());
                 }
                 let owner = self.client_id();
@@ -330,24 +490,29 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                 let req_id = id.unwrap_or(Value::Null);
                 let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
                 let Some(record) = self.session_store.load(&session_id)? else {
-                    self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND");
+                    self.respond_error(&tx, req_id, ERR_SESSION_NOT_FOUND, "SESSION_NOT_FOUND");
                     return Ok(());
                 };
                 let owner = self.client_id();
                 if record.owner != owner {
-                    self.respond_error(
+                    self.respond_error_data(
                         &tx,
                         req_id,
-                        -32010,
+                        ERR_SESSION_OWNER,
                         &format!(
                             "SESSION_OWNED_BY_OTHER_CLIENT: owner={} session={}",
                             record.owner, session_id
                         ),
+                        json!({
+                            "code": "SESSION_OWNED_BY_OTHER_CLIENT",
+                            "owner": record.owner,
+                            "sessionId": session_id
+                        }),
                     );
                     return Ok(());
                 }
-                if let Err(msg) = self.acquire_lease(&session_id, &record.cwd) {
-                    self.respond_error(&tx, req_id, -32009, &msg);
+                if let Err((code, msg, data)) = self.acquire_lease(&session_id, &record.cwd) {
+                    self.respond_error_data(&tx, req_id, code, &msg, data);
                     return Ok(());
                 }
                 let history = trim_history(record.history.clone(), self.config.max_history_messages);
@@ -394,8 +559,73 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                         self.sessions.lock().unwrap().remove(&session_id);
                         self.respond(&tx, req_id, json!({"deleted": true}));
                     }
-                    Some(_) => self.respond_error(&tx, req_id, -32010, "SESSION_OWNED_BY_OTHER_CLIENT"),
-                    None => self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND"),
+                    Some(_) => self.respond_error(
+                        &tx,
+                        req_id,
+                        ERR_SESSION_OWNER,
+                        "SESSION_OWNED_BY_OTHER_CLIENT",
+                    ),
+                    None => self.respond_error(&tx, req_id, ERR_SESSION_NOT_FOUND, "SESSION_NOT_FOUND"),
+                }
+            }
+            "session/lease_info" => {
+                let lease = self.lease_store.current().map_err(|e| TeamError::Other(e.to_string()))?;
+                self.respond(&tx, id.unwrap_or(Value::Null), json!({"lease": lease}));
+            }
+            "session/takeover_lease" => {
+                // 管理员显式强制接管：必须 confirm=true，并写入审计原因
+                let req_id = id.unwrap_or(Value::Null);
+                if params["confirm"].as_bool() != Some(true) {
+                    self.respond_error(
+                        &tx,
+                        req_id,
+                        ERR_INVALID_PARAMS,
+                        "CONFIRM_REQUIRED: 强制接管需 confirm=true",
+                    );
+                    return Ok(());
+                }
+                let cwd = params["cwd"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.config.root.clone());
+                if !within_root(&self.config.root, &cwd) {
+                    self.respond_error_data(
+                        &tx,
+                        req_id,
+                        ERR_INVALID_CWD,
+                        &format!("INVALID_CWD: {} 位于工作目录根之外", cwd.display()),
+                        json!({"code": "INVALID_CWD", "cwd": cwd, "root": self.config.root}),
+                    );
+                    return Ok(());
+                }
+                let owner = self.client_id();
+                let sid = params["sessionId"]
+                    .as_str()
+                    .unwrap_or("manual-takeover")
+                    .to_string();
+                let reason = params["reason"].as_str().map(str::to_string);
+                match self.lease_store.force_takeover(
+                    owner,
+                    sid,
+                    cwd,
+                    self.config.lease_ttl_secs,
+                    reason,
+                ) {
+                    Ok(guard) => {
+                        let summary = json!({
+                            "token": guard.lease().token,
+                            "owner": guard.lease().owner,
+                            "forceTaken": true,
+                            "forceReason": guard.lease().force_reason
+                        });
+                        let mut slot = self.lease.lock().unwrap();
+                        if let Some(old) = slot.as_mut() {
+                            old.detach();
+                        }
+                        *slot = Some(guard);
+                        self.respond(&tx, req_id, json!({"takenOver": true, "lease": summary}));
+                    }
+                    Err(e) => self.respond_error(&tx, req_id, ERR_LEASE_CONFLICT, &e.to_string()),
                 }
             }
             "session/prompt" => {
@@ -404,11 +634,28 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                 };
                 let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
                 if !self.sessions.lock().unwrap().contains_key(&session_id) {
-                    self.respond_error(&tx, req_id, -32002, "SESSION_NOT_FOUND");
+                    self.respond_error(&tx, req_id, ERR_SESSION_NOT_FOUND, "SESSION_NOT_FOUND");
                     return Ok(());
                 }
-                if let Err(msg) = self.renew_lease() {
-                    self.respond_error(&tx, req_id, -32009, &msg);
+                // 同一会话串行执行，防止两个 prompt 同时读写同一 history / 工具目录
+                if !self
+                    .active_prompts
+                    .lock()
+                    .unwrap()
+                    .insert(session_id.clone())
+                {
+                    self.respond_error_data(
+                        &tx,
+                        req_id,
+                        ERR_SESSION_BUSY,
+                        "SESSION_BUSY: 同一会话已有执行中的 prompt",
+                        json!({"code": "SESSION_BUSY", "sessionId": session_id}),
+                    );
+                    return Ok(());
+                }
+                if let Err((code, msg, data)) = self.renew_lease() {
+                    self.active_prompts.lock().unwrap().remove(&session_id);
+                    self.respond_error_data(&tx, req_id, code, &msg, data);
                     return Ok(());
                 }
                 let prompt = params["prompt"]
@@ -421,7 +668,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     })
                     .unwrap_or_default();
                 if prompt.trim().is_empty() {
-                    self.respond_error(&tx, req_id, -32602, "EMPTY_PROMPT");
+                    self.active_prompts.lock().unwrap().remove(&session_id);
+                    self.respond_error(&tx, req_id, ERR_INVALID_PARAMS, "EMPTY_PROMPT");
                     return Ok(());
                 }
                 let token = CancelToken::new();
@@ -442,9 +690,16 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     if let Some(token) = cancels.get(sid) {
                         token.cancel();
                     }
+                    drop(cancels);
+                    self.clear_session_permissions(sid);
                 } else {
+                    let sids: Vec<String> = cancels.keys().cloned().collect();
                     for token in cancels.values() {
                         token.cancel();
+                    }
+                    drop(cancels);
+                    for sid in sids {
+                        self.clear_session_permissions(&sid);
                     }
                 }
                 if let Some(req_id) = id {
@@ -509,6 +764,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
 
         let result = loop_.run(&prompt).await;
         self.cancels.lock().unwrap().remove(&session_id);
+        self.active_prompts.lock().unwrap().remove(&session_id);
+        self.clear_session_permissions(&session_id);
         match result {
             Ok(res) => {
                 let mut history: Vec<LlmMessage> = res
@@ -621,6 +878,13 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ToolApprover for AcpToolApprover<W>
         let id = self.runtime.next_request_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         self.runtime.pending_permissions.lock().unwrap().insert(id, sender);
+        self.runtime
+            .permission_owners
+            .lock()
+            .unwrap()
+            .entry(self.session_id.clone())
+            .or_default()
+            .push(id);
         self.receivers
             .lock()
             .unwrap()
@@ -703,7 +967,10 @@ where
         out: Arc::new(tokio::sync::Mutex::new(writer)),
         sessions: Mutex::new(HashMap::new()),
         cancels: Mutex::new(HashMap::new()),
+        active_prompts: Mutex::new(HashSet::new()),
         pending_permissions: Mutex::new(HashMap::new()),
+        permission_owners: Mutex::new(HashMap::new()),
+        initialized: AtomicBool::new(false),
         next_request_id: AtomicU64::new(1),
         next_session_id: AtomicU64::new(1),
     });
@@ -747,6 +1014,13 @@ where
             }
         }
     }
+    // stdin EOF 前可能仍有未刷出的最终响应，先排空输出队列再释放租约
+    while let Ok(msg) = out_rx.try_recv() {
+        let mut out = runtime.out.lock().await;
+        let _ = out.write_all(msg.as_bytes()).await;
+        let _ = out.write_all(b"\n").await;
+        let _ = out.flush().await;
+    }
     heartbeat.abort();
     runtime.lease.lock().unwrap().take();
     Ok(())
@@ -785,5 +1059,25 @@ mod tests {
         assert_eq!(deny.decision, ApprovalDecision::Deny);
         assert_eq!(deny.remember_scope, Some("tool"));
         assert_eq!(AcpDecision::from_client_value(&json!({})).decision, ApprovalDecision::Deny);
+    }
+
+    #[test]
+    fn cwd_guard_rejects_parent_escape_and_allows_subdir() {
+        let root = PathBuf::from("D:/work/aw");
+        assert!(within_root(&root, Path::new("D:/work/aw")));
+        assert!(within_root(&root, Path::new("D:/work/aw/sub")));
+        assert!(within_root(&root, Path::new("D:/work/aw/sub/../other")));
+        assert!(within_root(&root, Path::new("sub/..")));
+        assert!(!within_root(&root, Path::new("D:/work/other")));
+        assert!(!within_root(&root, Path::new("../escape")));
+        assert!(!within_root(&root, Path::new("D:/work/aw-other")));
+    }
+
+    #[test]
+    fn client_id_validation_blocks_injection() {
+        assert_eq!(validate_client_id(" client-A ").unwrap(), "client-A");
+        assert!(validate_client_id("").is_err());
+        assert!(validate_client_id("../evil").is_err());
+        assert!(validate_client_id("a".repeat(65).as_str()).is_err());
     }
 }

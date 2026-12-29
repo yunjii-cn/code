@@ -683,6 +683,60 @@ export async function getWorkspaceDiff(): Promise<WorkspaceDiff> {
   return invoke<WorkspaceDiff>("get_workspace_diff");
 }
 
+/** ACP 常驻会话摘要（与独立 ACP 进程共享 <root>/.aw/） */
+export interface AcpSessionSummary {
+  sessionId: string;
+  cwd: string;
+  owner: string;
+  updatedAt: string;
+  historyLength: number;
+}
+
+export interface AcpMessageView {
+  role: string;
+  content: string;
+}
+
+export interface WorkspaceLease {
+  token: string;
+  owner: string;
+  session_id: string;
+  cwd: string;
+  pid: number;
+  acquired_at: string;
+  heartbeat_at: string;
+  expires_at_ms: number;
+  force_taken?: boolean;
+  force_reason?: string | null;
+}
+
+export async function listAcpSessions(): Promise<AcpSessionSummary[]> {
+  return invoke<AcpSessionSummary[]>("list_acp_sessions");
+}
+
+export async function getAcpSessionHistory(
+  sessionId: string
+): Promise<AcpMessageView[]> {
+  return invoke<AcpMessageView[]>("get_acp_session_history", { sessionId });
+}
+
+export async function deleteAcpSession(sessionId: string): Promise<boolean> {
+  return invoke<boolean>("delete_acp_session", { sessionId });
+}
+
+export async function getWorkspaceLease(): Promise<WorkspaceLease | null> {
+  return invoke<WorkspaceLease | null>("get_workspace_lease");
+}
+
+export async function releaseWorkspaceLease(
+  reason?: string
+): Promise<boolean> {
+  return invoke<boolean>("release_workspace_lease", {
+    confirm: true,
+    reason: reason ?? "桌面端用户手动释放",
+  });
+}
+
 /** 非流式调用 AgentLoop */
 export async function agentChat(prompt: string): Promise<AgentChatResult> {
   return invoke<AgentChatResult>("agent_chat", { prompt });

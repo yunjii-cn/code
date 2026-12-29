@@ -158,8 +158,32 @@
 
 回归：`cargo test -p agent-team` **794+11+10**、`cargo test -p timeflow-ai` **78**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
 
-## 11. 尚未完成（后续迭代）
+## 11. P8：协议与状态机深度打磨、桌面端统一视图（2026-12-29 续）
 
-- ACP 会话与桌面端 `ChatPanel` 的统一会话视图（当前桌面端走 SQLite `SessionStore`，ACP 走独立 `.aw/acp-sessions/`）。
-- 租约强制接管 / 管理员释放命令与 UI（当前仅支持过期自动接管或持有者正常退出释放）。
+### P8a ACP 协议与状态机加固
+
+- **同会话串行**：`active_prompts` 保证同一会话同时只有一个 `session/prompt`，并发请求返回 `-32008 SESSION_BUSY`（结构化 `data.sessionId`）；不同会话仍可并发。
+- **结构化错误**：所有错误响应附 `error.data.code` 及上下文（owner / sessionId / pid / cwd / root / current / requested），客户端无需解析 message 文本。
+- **权限请求生命周期**：`permission_owners` 记录会话→未决请求 ID，`session/cancel`、prompt 正常结束或异常时统一 `clear_session_permissions`，避免 oneshot 悬挂；stdin EOF 前先排空输出队列再释放租约。
+- **边界与身份校验**：`cwd` 必须位于 `config.root` 之内（词法规范化 `..`，拒绝 `-32006 INVALID_CWD`），防止把 `.aw/workspace-lease.json` 写到 root 之外；`clientInfo.name` 限 1~64 位 `[A-Za-z0-9_.-]`；已初始化后禁止 `initialize` 静默切换身份（`-32007 CLIENT_ID_MISMATCH`）。
+- **并发文件写入**：`AcpSessionStore::save` 临时文件名带 `session_id + pid + seq`，避免多会话并发保存互相踩踏。
+- **租约强制接管协议**：新增 `session/lease_info` 与 `session/takeover_lease`（必须 `confirm=true`、记录 `force_reason`，写 `<root>/.aw/workspace-lease-audit.jsonl` 审计日志）。
+- ⚠️ **实测修复的租约竞态**：同 owner 重入时新旧 `WorkspaceLeaseGuard` 共用同一 token，替换旧 Guard 会触发其 `Drop` 把新续期的租约文件删除。现新增 `detach()`，ACP 替换 Guard 前先 detach 旧值，并补单测。
+
+### P8b 桌面端 ACP 会话视图与租约管理
+
+- `commands/team.rs` 新增 `list_acp_sessions` / `get_acp_session_history` / `delete_acp_session` / `get_workspace_lease` / `release_workspace_lease(confirm, reason)`；与独立 ACP 进程共享 `<repo_path>/.aw/`，并复用强制接管审计。
+- `ChatPanel.tsx` 页脚新增克制的「ACP 会话与租约」折叠面板：查看租约持有者、强制释放、浏览/删除 ACP 会话与历史。
+
+### P8c 附带修复：消除 `timeflow-ai` 既有 flaky
+
+- `EmbeddingIndex::search` 同分按 `snapshot_id` 升序打破平局，避免 `HashMap` 随机迭代顺序造成结果不稳定；`search::tests::test_search_database_query` 改用与目标快照完全一致的文本查询（Mock hashing-trick 不做中文语义分词）。连续 5 次运行 `cargo test -p timeflow-ai` 均 78 全过。
+
+实测（`tests/acp_polish_e2e.py`，真实本地 Qwen4）：clientInfo 注入拦截 `-32602`、cwd 越界 `-32006`、同会话并发 `-32008 SESSION_BUSY`、身份切换 `-32007`、未确认接管 `-32602 CONFIRM_REQUIRED`、确认接管 + 审计日志、原持有者 `-32009 WORKSPACE_LEASE_LOST`、`session/cancel` 清理未决权限并使 prompt 立即 `cancelled` 收尾，全链路 PASS；原有 `acp_stdio_e2e.py` 与 `acp_restart_lease_e2e.py` 回归 PASS。
+
+回归：`cargo test -p agent-team` **797+11+10**、`cargo test -p timeflow-ai` **78×5 稳定通过**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
+
+## 12. 尚未完成（后续迭代）
+
+- 桌面端 `ChatPanel` 与独立 ACP 会话历史的双向导入（当前桌面端可查看/删除 ACP 会话，但聊天输入框仍只驱动本进程 `AgentLoop` + SQLite `SessionStore`）。
 - 多客户端并发编辑同一工作目录时的文件级 diff 合并策略（当前由租约保证独占，不做并发合并）。

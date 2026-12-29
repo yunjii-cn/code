@@ -77,16 +77,27 @@ impl AcpSessionStore {
         Ok(self.dir.join(format!("{session_id}.json")))
     }
 
-    /// 保存（或覆盖）会话记录
+    /// 保存（或覆盖）会话记录；临时文件带会话与调用唯一后缀，避免并发写互相踩踏
     pub fn save(&self, record: &AcpSessionRecord) -> Result<()> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let path = self.file_for(&record.session_id)?;
         let text = serde_json::to_string_pretty(record)
             .map_err(|e| TeamError::Config(format!("序列化 ACP 会话失败: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.dir.join(format!(
+            ".{}.{}.{}.tmp",
+            record.session_id,
+            std::process::id(),
+            seq
+        ));
         std::fs::write(&tmp, text)
             .map_err(|e| TeamError::Config(format!("写入 ACP 会话临时文件失败: {e}")))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| TeamError::Config(format!("提交 ACP 会话文件失败: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TeamError::Config(format!(
+                "提交 ACP 会话文件失败: {e}"
+            )));
+        }
         Ok(())
     }
 

@@ -30,7 +30,10 @@ import {
 } from "lucide-react";
 import { streamAgentThinking, cancelAgentStream, setToolApproval, approveToolCall,
   getApprovalPolicy, removeApprovalRule, clearApprovalRules,
+  listAcpSessions, getAcpSessionHistory, deleteAcpSession,
+  getWorkspaceLease, releaseWorkspaceLease,
   type StreamEvent, type ApprovalRule,
+  type AcpSessionSummary, type AcpMessageView, type WorkspaceLease,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -119,6 +122,10 @@ export default function ChatPanel() {
   /** 审批策略中心（持久化规则） */
   const [policyRules, setPolicyRules] = useState<ApprovalRule[]>([]);
   const [policyOpen, setPolicyOpen] = useState(false);
+  const [acpOpen, setAcpOpen] = useState(false);
+  const [acpSessions, setAcpSessions] = useState<AcpSessionSummary[]>([]);
+  const [acpLease, setAcpLease] = useState<WorkspaceLease | null>(null);
+  const [acpHistory, setAcpHistory] = useState<{ sessionId: string; items: AcpMessageView[] } | null>(null);
   /** 对话轮次（D4 多轮上下文） */
   const [roundCount, setRoundCount] = useState(0);
 
@@ -301,6 +308,53 @@ export default function ChatPanel() {
   useEffect(() => {
     void refreshPolicy();
   }, [refreshPolicy]);
+
+  /** 读取 ACP 常驻会话与工作目录租约状态 */
+  const refreshAcp = useCallback(async () => {
+    try {
+      const [sessions, lease] = await Promise.all([
+        listAcpSessions(),
+        getWorkspaceLease(),
+      ]);
+      setAcpSessions(sessions);
+      setAcpLease(lease);
+    } catch (err) {
+      console.warn("读取 ACP 会话/租约失败:", err);
+    }
+  }, []);
+
+  const handleReleaseLease = useCallback(async () => {
+    try {
+      await releaseWorkspaceLease();
+      await refreshAcp();
+    } catch (err) {
+      console.warn("释放工作目录租约失败:", err);
+    }
+  }, [refreshAcp]);
+
+  const handleDeleteAcpSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        await deleteAcpSession(sessionId);
+        setAcpHistory((prev) =>
+          prev?.sessionId === sessionId ? null : prev
+        );
+        await refreshAcp();
+      } catch (err) {
+        console.warn("删除 ACP 会话失败:", err);
+      }
+    },
+    [refreshAcp]
+  );
+
+  const handleViewAcpHistory = useCallback(async (sessionId: string) => {
+    try {
+      const items = await getAcpSessionHistory(sessionId);
+      setAcpHistory({ sessionId, items });
+    } catch (err) {
+      console.warn("读取 ACP 会话历史失败:", err);
+    }
+  }, []);
 
   /** 回传工具审批决策（可选落盘为持久化规则） */
   const handleApproval = useCallback(
@@ -687,6 +741,16 @@ export default function ChatPanel() {
             >
               审批策略中心 ({policyRules.length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAcpOpen((v) => !v);
+                void refreshAcp();
+              }}
+              className="text-zinc-400 hover:text-zinc-200 underline-offset-2 hover:underline"
+            >
+              ACP 会话与租约 ({acpSessions.length})
+            </button>
             <label className="flex items-center gap-1.5 cursor-pointer text-zinc-400">
               <input
                 type="checkbox"
@@ -746,6 +810,62 @@ export default function ChatPanel() {
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+        {acpOpen && (
+          <div className="mt-2 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 text-xs space-y-2 max-h-48 overflow-auto">
+            <div className="flex items-center justify-between gap-2 text-zinc-400">
+              <span>工作目录租约：{acpLease ? `${acpLease.owner} · ${acpLease.session_id}` : "空闲"}</span>
+              {acpLease && (
+                <button
+                  type="button"
+                  onClick={() => void handleReleaseLease()}
+                  className="text-amber-400 hover:text-amber-300 shrink-0"
+                  title="写入审计日志并释放租约（需确认）"
+                >
+                  强制释放
+                </button>
+              )}
+            </div>
+            {acpSessions.length === 0 ? (
+              <div className="text-zinc-600">暂无 ACP 常驻会话记录。</div>
+            ) : (
+              acpSessions.map((s) => (
+                <div key={s.sessionId} className="rounded bg-zinc-800/60 px-2 py-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-300 truncate" title={s.sessionId}>
+                      {s.sessionId} <span className="text-zinc-500">· {s.owner} · {s.historyLength} 条</span>
+                    </span>
+                    <span className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleViewAcpHistory(s.sessionId)}
+                        className="text-zinc-400 hover:text-zinc-200"
+                      >
+                        历史
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteAcpSession(s.sessionId)}
+                        className="text-zinc-500 hover:text-red-400"
+                        title="删除会话记录"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </span>
+                  </div>
+                  {acpHistory?.sessionId === s.sessionId && (
+                    <div className="border-t border-zinc-700 pt-1 space-y-0.5 max-h-24 overflow-auto">
+                      {acpHistory.items.map((m, i) => (
+                        <div key={i} className="text-zinc-500 truncate" title={m.content}>
+                          <span className="text-zinc-400">{m.role}:</span> {m.content}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}
