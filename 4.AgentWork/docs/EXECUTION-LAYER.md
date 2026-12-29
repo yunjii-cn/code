@@ -54,8 +54,17 @@
 
 实测：`cargo run -p agent-team --example dag_executor_strata`（Qwen4 规划 + Claude Code 内部后端）→ **规划 3591 ms / 执行 13497 ms / 总 17089 ms**，DAG `progress=(1,1)`、`Merged`，正确生成 `hello.txt="ok"` 与 `check.py`。注意 32K 下 Qwen4 倾向把小需求合并为 1 个任务，复杂需求仍建议拆得更明确。`cargo test -p agent-team` 771+11+10 全过，`cargo test -p timeflow-ai` 78 全过，`npm run build`（`apps/desktop`）与关键 crate check 均通过。
 
-## 6. 尚未完成（后续迭代）
+## 6. P3：真实进度、自动验收与 Coder 落盘（2026-12-29 续）
 
-- `stream_task_progress` 仍模拟状态流转；`ChatPanel` 的停止按钮只改前端状态，未中断后端 AgentLoop。
-- `Coder` 产物落盘与 `Orchestrator::review` 自动验收尚未接入 DAG 状态机（当前执行成功即 `Merged`）。
-- 常驻 ACP 会话与审批 / diff 回放（P2 长期项）。
+- `orchestrator.rs` 抽出 `review_with_engine(&dyn LlmEngine, ...)`，`Orchestrator::review` 委托给它；`dag_executor.rs` 新增 `DagReviewer` trait 与 `OrchestratorReviewer`。
+- `DagExecutionOptions` 新增 `event_sink: Option<EventSink>` 与 `reviewer: Option<Arc<dyn DagReviewer>>`；`apply_result` 按真实状态发射 `StreamEvent::Progress`（Running 30 → Verifying 80 → Merged / Failed / VerifyFailed 100），验收 FAIL 时走 `TaskVerifyFailed` → `retry_task` 自动重试一次（附验收反馈），仍失败则 `VerifyFailed`。
+- `commands/team.rs`：`execute_workflow_step(executor, auto_review, app_handle)` 注入 `agent_stream` 进度事件与可选 `OrchestratorReviewer`；`stream_task_progress` 改为按当前 DAG 真实状态重放进度（不再 sleep 模拟）。`TaskBoard.tsx` 新增「自动验收」开关与实时进度条。
+- `coder.rs`：`Coder::write_artifact(&CodeArtifact, root)` 将 create / modify / delete 落盘到 `root` 下，复用 `ensure_within_root` 做越界校验。
+
+实测：`AUTO_REVIEW=1 cargo run -p agent-team --example dag_executor_strata` → Qwen4 规划出 2 个任务（45607 ms），Claude Code 内部后端逐轮执行（18435 ms + 19889 ms），进度事件 `Running→Verifying→Merged` 逐任务真实发射，自动验收均 PASS，总 88619 ms，`progress=(2,2)`，`hello.txt="ok"` 与 `check.py` 正确。`cargo test -p agent-team` 774+11+10 全过，`timeflow-ai` 78 全过，`npm run build` 与关键 crate check 通过。
+
+## 7. 尚未完成（后续迭代）
+
+- `ChatPanel` 的停止按钮只改前端状态，未中断后端 AgentLoop。
+- 常驻 ACP 会话与审批 / diff 回放；`Coder::write_artifact` 尚未接入 DAG 执行链（当前文件改动由 CLI 后端直接落盘）。
+- 验收器当前判断依据是执行器输出文本而非工作目录文件快照；后续可补文件 diff 作为验收证据。

@@ -6,7 +6,11 @@
 // 依赖：http://127.0.0.1:18080 已加载本地 Qwen4；claude CLI 在 PATH 中。
 // 流程：Qwen4 / Orchestrator 规划 DAG → Claude Code 内部后端逐轮执行就绪任务 → 回写状态机。
 
-use agent_team::{DagExecutionOptions, DagScheduler, ExecutorKind, execute_dag_step, plan_dag};
+use agent_team::{
+    DagExecutionOptions, DagScheduler, ExecutorKind, OrchestratorReviewer, execute_dag_step,
+    plan_dag,
+};
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::time::Instant;
 use timeflow_ai::{AiConfig, LlmProvider, RoutingHint, create_engine};
@@ -49,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         println!("  - {} [{}] deps={:?}", t.id, t.title, t.dependencies);
     }
 
+    let auto_review = std::env::var("AUTO_REVIEW").map(|v| v == "1").unwrap_or(false);
     let mut scheduler = DagScheduler::new(dag)?;
     let options = DagExecutionOptions {
         kind: ExecutorKind::ClaudeCode,
@@ -58,6 +63,35 @@ async fn main() -> anyhow::Result<()> {
         context_tokens: 32768,
         timeout_secs: 600,
         extra_env: HashMap::new(),
+        event_sink: Some(Arc::new(|evt| {
+            if let agent_team::StreamEvent::Progress {
+                task_id,
+                new_state,
+                percent,
+                ..
+            } = evt
+            {
+                println!("  PROGRESS {task_id} -> {new_state} ({percent}%)");
+            }
+        })),
+        reviewer: if auto_review {
+            let review_cfg = timeflow_ai::AiConfig {
+                provider: timeflow_ai::LlmProvider::OpenAi,
+                base_url: base_url.clone(),
+                api_key: Some("local-strata".to_string()),
+                model: model.clone(),
+                timeout: std::time::Duration::from_secs(180),
+                max_tokens: 512,
+                temperature: 0.1,
+                routing_hint: RoutingHint::Code,
+            };
+            Some(Arc::new(OrchestratorReviewer::new(
+                timeflow_ai::create_engine(review_cfg)?,
+                &model,
+            )) as Arc<dyn agent_team::DagReviewer>)
+        } else {
+            None
+        },
     };
 
     let mut step = 0;

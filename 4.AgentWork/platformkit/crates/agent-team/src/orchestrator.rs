@@ -126,33 +126,14 @@ impl Orchestrator {
         acceptance_criteria: &str,
         artifact: &str,
     ) -> Result<(bool, String)> {
-        let system = self.build_system_prompt();
-        let user = format!(
-            "## 任务验收\n\n\
-            任务标题：{task_title}\n\n\
-            验收标准：{acceptance_criteria}\n\n\
-            任务产出：\n```\n{artifact}\n```\n\n\
-            请判断产出是否满足验收标准。第一行输出 `PASS` 或 `FAIL`，第二行起输出具体反馈。"
-        );
-
-        let response = self.engine.complete(&system, &user).await?;
-        let content = response.trim();
-
-        let passed = content
-            .lines()
-            .next()
-            .map(|line| line.trim().eq_ignore_ascii_case("PASS"))
-            .unwrap_or(false);
-
-        let feedback = content
-            .lines()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
-
-        Ok((passed, feedback))
+        review_with_engine(
+            self.engine.as_ref(),
+            &self.build_system_prompt(),
+            task_title,
+            acceptance_criteria,
+            artifact,
+        )
+        .await
     }
 
     /// 解析 LLM 响应为 TaskDag
@@ -250,6 +231,40 @@ impl Orchestrator {
 ///   1. 纯 JSON（直接以 `{` 开头）
 ///   2. ```json ... ``` 包裹
 ///   3. ``` ... ``` 包裹
+/// 使用任意 LlmEngine 验收任务产出（供 DAG 自动验收复用）
+///
+/// 第一行 `PASS` / `FAIL`，其余为具体反馈。
+pub async fn review_with_engine(
+    engine: &dyn LlmEngine,
+    system: &str,
+    task_title: &str,
+    acceptance_criteria: &str,
+    artifact: &str,
+) -> Result<(bool, String)> {
+    let user = format!(
+        "## 任务验收\n\n\
+        任务标题：{task_title}\n\n\
+        验收标准：{acceptance_criteria}\n\n\
+        任务产出：\n```\n{artifact}\n```\n\n\
+        请判断产出是否满足验收标准。第一行输出 `PASS` 或 `FAIL`，第二行起输出具体反馈。"
+    );
+    let response = engine.complete(system, &user).await?;
+    let content = response.trim();
+    let passed = content
+        .lines()
+        .next()
+        .map(|line| line.trim().eq_ignore_ascii_case("PASS"))
+        .unwrap_or(false);
+    let feedback = content
+        .lines()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    Ok((passed, feedback))
+}
+
 pub fn extract_json(content: &str) -> Result<&str> {
     let trimmed = content.trim();
 

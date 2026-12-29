@@ -1639,6 +1639,8 @@ fn build_dag_options(
         context_tokens: 32768,
         timeout_secs: 600,
         extra_env,
+        event_sink: None,
+        reviewer: None,
     })
 }
 
@@ -1646,9 +1648,21 @@ fn build_dag_options(
 #[tauri::command]
 pub async fn execute_workflow_step(
     executor: String,
+    auto_review: Option<bool>,
+    app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<WorkflowOverview> {
-    let options = build_dag_options(&executor, None, &state)?;
+    let mut options = build_dag_options(&executor, None, &state)?;
+    options.event_sink = Some(std::sync::Arc::new(move |evt| {
+        let _ = app_handle.emit("agent_stream", &evt);
+    }));
+    if auto_review.unwrap_or(false) {
+        let cfg = state.ai_config.lock().unwrap().clone();
+        let engine = timeflow_ai::create_engine(cfg.clone()).map_err(|e| crate::AppError::Ai(e))?;
+        options.reviewer = Some(std::sync::Arc::new(agent_team::OrchestratorReviewer::new(
+            engine, &cfg.model,
+        )));
+    }
 
     // 短暂持锁取出 scheduler，执行期不阻塞其他只读命令，结束无论成败都放回
     let mut scheduler = {
@@ -1696,9 +1710,10 @@ pub async fn execute_workflow_step(
     Ok(build_overview(&workflow))
 }
 
-/// 流式推送任务执行进度
+/// 按真实调度状态推送任务进度事件
 ///
-/// 模拟单个任务从 Pending → Running → Verifying → Merged 的过程。
+/// 不再模拟状态流转：`execute_workflow_step` 已实时发射 `agent_stream` 的 Progress 事件；
+/// 本命令供前端在需要时按当前 DAG 状态重放一次真实进度。
 #[tauri::command]
 pub async fn stream_task_progress(
     task_id: String,
@@ -1708,35 +1723,45 @@ pub async fn stream_task_progress(
 ) -> AppResult<String> {
     use agent_team::StreamEvent;
 
-    let wf_id = {
-        let wf = state.team.workflow.lock().unwrap();
-        wf.workflow_id.clone().unwrap_or_else(|| "wf_demo".to_string())
+    let wf = state.team.workflow.lock().unwrap();
+    let wf_id = wf.workflow_id.clone().unwrap_or_else(|| "wf_none".to_string());
+    let percent = wf
+        .scheduler
+        .as_ref()
+        .map(|s| s.progress_percent() as u8)
+        .unwrap_or(0);
+
+    let events: Vec<(String, String, String)> = match (&wf.dag, &wf.scheduler) {
+        (Some(dag), Some(scheduler)) => {
+            if let Some(task) = dag.tasks.iter().find(|t| t.id == task_id) {
+                let st = scheduler
+                    .task_state(&task.id)
+                    .map(|s| s.to_string().split('(').next().unwrap_or("Pending").to_string())
+                    .unwrap_or_else(|| "Pending".to_string());
+                vec![(task.id.clone(), task.title.clone(), st)]
+            } else {
+                dag.tasks
+                    .iter()
+                    .map(|t| {
+                        let st = scheduler
+                            .task_state(&t.id)
+                            .map(|s| s.to_string().split('(').next().unwrap_or("Pending").to_string())
+                            .unwrap_or_else(|| "Pending".to_string());
+                        (t.id.clone(), t.title.clone(), st)
+                    })
+                    .collect()
+            }
+        }
+        _ => vec![(task_id, task_title, "Pending".to_string())],
     };
 
-    // 模拟任务状态流转
-    let states = vec![
-        ("Pending", 0u8),
-        ("Running", 30),
-        ("Running", 60),
-        ("Verifying", 80),
-        ("Merged", 100),
-    ];
-
-    for (new_state, percent) in &states {
-        let event = StreamEvent::progress(
-            &wf_id,
-            &task_id,
-            &task_title,
-            *new_state,
-            *percent,
-        );
-        app_handle.emit("agent_stream", &event).map_err(|e| {
-            crate::AppError::Other(format!("推送进度失败: {e}"))
-        })?;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for (id, title, st) in events {
+        let event = StreamEvent::progress(&wf_id, &id, &title, &st, percent);
+        app_handle
+            .emit("agent_stream", &event)
+            .map_err(|e| crate::AppError::Other(format!("推送进度失败: {e}")))?;
     }
-
-    Ok(format!("任务 {task_id} 进度推送完毕"))
+    Ok(wf_id)
 }
 
 /// 列出所有多入口

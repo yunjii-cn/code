@@ -292,6 +292,45 @@ impl Coder {
     pub fn current_model(&self) -> &str {
         &self.model_id
     }
+
+    /// 将 CodeArtifact 的文件改动落盘到 `root` 之下（带路径越界校验）
+    ///
+    /// Create / Modify 会创建父目录并写入内容；Delete 会删除目标文件（不存在时忽略）。
+    /// 返回实际落盘的路径列表。
+    pub fn write_artifact(
+        &self,
+        artifact: &CodeArtifact,
+        root: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        use crate::executor::ensure_within_root;
+
+        let root = ensure_within_root(root, root)?;
+        let mut written = Vec::new();
+        for change in &artifact.files {
+            let target = ensure_within_root(&root, std::path::Path::new(&change.path))?;
+            match change.action {
+                FileAction::Create | FileAction::Modify => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            TeamError::Other(format!("创建目录 {} 失败: {e}", parent.display()))
+                        })?;
+                    }
+                    std::fs::write(&target, &change.content).map_err(|e| {
+                        TeamError::Other(format!("写入文件 {} 失败: {e}", target.display()))
+                    })?;
+                }
+                FileAction::Delete => {
+                    if target.exists() {
+                        std::fs::remove_file(&target).map_err(|e| {
+                            TeamError::Other(format!("删除文件 {} 失败: {e}", target.display()))
+                        })?;
+                    }
+                }
+            }
+            written.push(target);
+        }
+        Ok(written)
+    }
 }
 
 #[cfg(test)]
@@ -561,5 +600,27 @@ mod tests {
         assert_eq!(artifact.file_count(), 1);
         assert_eq!(artifact.summary, "");
         assert_eq!(artifact.commit_message, "");
+    }
+
+    #[test]
+    fn test_write_artifact_creates_and_deletes_within_root() {
+        let coder = make_coder("{}");
+        let root = std::env::temp_dir().join("aw_coder_write_artifact_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut artifact = CodeArtifact::empty();
+        artifact.add_file("src/a.txt", "hello", FileAction::Create);
+        artifact.add_file("src/b.txt", "temp", FileAction::Create);
+        artifact.add_file("src/b.txt", "", FileAction::Delete);
+        let written = coder.write_artifact(&artifact, &root).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(std::fs::read_to_string(root.join("src/a.txt")).unwrap(), "hello");
+        assert!(!root.join("src/b.txt").exists());
+
+        let mut escape = CodeArtifact::empty();
+        escape.add_file("../escape.txt", "bad", FileAction::Create);
+        assert!(coder.write_artifact(&escape, &root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

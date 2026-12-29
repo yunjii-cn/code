@@ -466,9 +466,13 @@ export async function planWorkflow(
 
 /** 推进一步 DAG 调度并用内部执行后端真实执行就绪任务 */
 export async function executeWorkflowStep(
-  executor: string
+  executor: string,
+  autoReview = false
 ): Promise<WorkflowOverview> {
-  return invoke<WorkflowOverview>("execute_workflow_step", { executor });
+  return invoke<WorkflowOverview>("execute_workflow_step", {
+    executor,
+    autoReview,
+  });
 }
 
 export async function getCurrentWorkflow(): Promise<WorkflowOverview> {

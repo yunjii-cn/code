@@ -67,7 +67,7 @@ mod dag_executor;
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, EventEmitter};
 pub use dag_executor::{
-    DagExecutionOptions, TaskExecutionRecord,
+    DagExecutionOptions, DagReviewer, EventSink, OrchestratorReviewer, TaskExecutionRecord,
     build_request as build_dag_task_request, build_task_prompt,
     execute_step as execute_dag_step, execute_step_with as execute_dag_step_with,
     plan_dag,
@@ -92,7 +92,7 @@ pub use scheduler::{DagScheduler, ScheduleEvent, ScheduleAction};
 pub use context::{
     SharedContext, ContextEntry, ContextCategory, AgentContext, Artifact, ArtifactType,
 };
-pub use orchestrator::{Orchestrator, OrchestratorConfig, extract_json};
+pub use orchestrator::{Orchestrator, OrchestratorConfig, extract_json, review_with_engine};
 pub use coder::{Coder, CoderConfig, CodeArtifact, FileChange, FileAction};
 pub use retry::{RetryPolicy, RetryExecutor, RetryResult, ErrorClassifier, ErrorKind};
 pub use employee::{

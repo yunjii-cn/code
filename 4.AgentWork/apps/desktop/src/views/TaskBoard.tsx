@@ -11,7 +11,8 @@
 // 真实 LLM 规划由 Orchestrator 完成；就绪任务经 DagExecutor 交给内部执行后端
 // ExecutorAdapter（Claude Code / OpenCode / Codex）执行并回写状态机。
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   ClipboardList,
   Play,
@@ -41,6 +42,7 @@ import {
   executeProjectTask,
   executeWorkflowStep,
   type ExecutorResult,
+  type StreamEvent,
   type WorkflowOverview,
   type ScheduleActionInfo,
   type TaskInfo,
@@ -88,6 +90,14 @@ export default function TaskBoard() {
   const [requirement, setRequirement] = useState("添加一个健康检查接口 /api/health");
   const [planning, setPlanning] = useState(false);
   const [useLlm, setUseLlm] = useState(true);
+  const [autoReview, setAutoReview] = useState(false);
+  const [progress, setProgress] = useState<{
+    task_id: string;
+    task_title: string;
+    new_state: string;
+    percent: number;
+  } | null>(null);
+  const unlistenRef = useRef<UnlistenFn | null>(null);
 
   // 最近一次调度动作
   const [lastActions, setLastActions] = useState<ScheduleActionInfo[]>([]);
@@ -113,6 +123,35 @@ export default function TaskBoard() {
 
   useEffect(() => {
     refresh();
+  }, [refresh]);
+
+  // 监听真实 DAG 进度事件（由 execute_workflow_step 发射）
+  useEffect(() => {
+    let cancelled = false;
+    const setup = async () => {
+      unlistenRef.current = await listen<StreamEvent>("agent_stream", (event) => {
+        const evt = event.payload;
+        if (evt.type !== "progress") return;
+        setProgress({
+          task_id: evt.task_id,
+          task_title: evt.task_title,
+          new_state: evt.new_state,
+          percent: evt.percent,
+        });
+        if (["Merged", "Failed", "Rejected", "VerifyFailed"].includes(evt.new_state)) {
+          refresh();
+        }
+      });
+      if (cancelled && unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+    };
+    setup();
+    return () => {
+      cancelled = true;
+      if (unlistenRef.current) unlistenRef.current();
+    };
   }, [refresh]);
 
   function showMessage(type: "success" | "error" | "info", text: string) {
@@ -160,7 +199,7 @@ export default function TaskBoard() {
     if (stepExecuting || !overview) return;
     try {
       setStepExecuting(true);
-      const data = await executeWorkflowStep(executor);
+      const data = await executeWorkflowStep(executor, autoReview);
       setOverview(data);
       const last = data.execution_records.slice(-1)[0];
       if (!last) {
@@ -382,6 +421,15 @@ export default function TaskBoard() {
                 />
                 真实 LLM 规划
               </label>
+              <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoReview}
+                  onChange={(e) => setAutoReview(e.target.checked)}
+                  className="accent-brand-500"
+                />
+                自动验收（失败自动重试一次）
+              </label>
               <span className="text-xs text-zinc-500">内部执行后端</span>
               <select
                 value={executor}
@@ -420,6 +468,22 @@ export default function TaskBoard() {
                 <span>执行当前需求</span>
               </button>
             </div>
+            {progress && (
+              <div className="rounded-lg bg-zinc-950 border border-zinc-800 p-2.5 text-xs space-y-1.5">
+                <div className="flex items-center justify-between text-zinc-400">
+                  <span>
+                    实时进度：{progress.task_title} · {progress.new_state}
+                  </span>
+                  <span className="font-mono">{progress.percent}%</span>
+                </div>
+                <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-brand-500 transition-all duration-300"
+                    style={{ width: `${progress.percent}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {execResult && (
               <pre className="max-h-48 overflow-auto rounded-lg bg-zinc-950 border border-zinc-800 p-3 text-xs text-zinc-300 whitespace-pre-wrap">
                 {execResult.output.slice(0, 6000)}
