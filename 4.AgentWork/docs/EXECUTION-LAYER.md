@@ -6,9 +6,9 @@
 
 | 层 | 模块 | 状态 |
 |---|---|---|
-| L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执） |
-| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发；P4 已接入 `Coder::write_artifact` 与文件快照验收 |
-| **L2 自主执行层** | `agent-team/src/agent_loop.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 会话落盘 |
+| L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执、工具审批卡片、diff 回放） |
+| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发；P4 已接入 `Coder::write_artifact` 与文件快照验收；P5 桌面端可选「结构化 Coder」后端 |
+| **L2 自主执行层** | `agent-team/src/{agent_loop,approval}.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 可中断 + 工具审批 + 会话落盘 |
 | **L1 协议与工具** | `timeflow-ai/src/tools.rs`、`llm.rs`、`tool_provider.rs`（扩展） | **补齐**：OpenAI function-calling、SSE 流式解析、工具 schema 暴露 |
 | **L1 内部执行后端** | `agent-team/src/executor.rs`（新增） | **补齐**：Claude Code / OpenCode / Codex 适配器 |
 | L1 命令执行 | `apps/mcp-bridge/src/server.rs` | 既有生产级实现，未改 |
@@ -87,7 +87,34 @@
 
 回归：`cargo test -p agent-team` 780+11+10、`cargo test -p timeflow-ai` 78、`npm run build`（`apps/desktop`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
 
-## 8. 尚未完成（后续迭代）
+## 8. P5：结构化 Coder 后端、工具审批与 diff 回放（2026-12-29 续）
 
-- 常驻 ACP 会话、工具审批与 diff 回放。
-- 桌面端 DAG 执行后端目前默认仍是 CLI（`artifact_coder` 可在库中注入，尚未在 UI 增加「结构化 Coder」执行后端选项）。
+### P5a 桌面端接通「结构化 Coder」执行后端
+
+- `commands/team.rs` 新增 `build_coder()`：以当前 AW 配置的 `LlmEngine` 构造 `Coder`；`build_dag_options` 识别 `executor="coder"` 时注入 `artifact_coder`，走 `Coder::execute → write_artifact` + 文件快照验收，不经 CLI 后端。
+- `execute_project_task` 同样支持 `coder`，直接产出结构化 `CodeArtifact` 并落盘，返回文件清单。
+- `TaskBoard.tsx` 内部执行后端下拉新增「结构化 Coder（JSON 产物落盘）」，DAG 与单需求两条链路均可选。
+
+### P5b 工具审批（两阶段通道，消除快速回传竞态）
+
+- 新增 `approval.rs`：`ApprovalDecision` / `ApprovalRequest` / `ToolApprover`（`prepare` 同步准备 + `approve` 异步等待）、`ReadOnlyApprover`、`AllowAllApprover`。
+- `StreamEvent` 新增 `ApprovalRequired { approval_id, tool_name, arguments }`；`AgentLoop::with_approver` 在工具执行前请求决策，拒绝时不执行工具、记录 failed trace 并把拒绝原因回填给模型继续答复。
+- ⚠️ **竞态修复**：初版「先发审批事件、再由 `approve()` 注册 oneshot 通道」会在前端快速回传时丢决策并挂起；现改为 `prepare()` 在 `emit(ApprovalRequired)` **之前**同步注册通道，`approve()` 仅等待。已补单测 `agent_loop_fast_approval_reply_does_not_hang`（3s 超时守护）。
+- 桌面端 `TeamState` 增 `approvals` / `approval_enabled` / `receivers`，`DesktopApprover` 实现两阶段桥；新增 `set_tool_approval`、`approve_tool_call` 命令；`ChatPanel` 增加「工具审批（写操作需确认）」开关与待审批卡片（允许 / 拒绝）。默认关闭，避免无交互时挂起。
+
+实测（`examples/agent_loop_approval_strata.rs`，真实本地 Qwen4）：
+| 决策 | 结果 |
+|---|---|
+| `APPROVAL_DECISION=deny` | 事件序 `tool_call→approval_required→tool_call→thinking→done`；`file/read status=failed`，工具未执行，模型依据拒绝原因给出答复（29748 ms） |
+| `APPROVAL_DECISION=allow` | `file/read status=success`，正确读出验证码 `AW-AP-3351`（20248 ms） |
+
+### P5c diff 回放
+
+- `commands/team.rs` 新增 `capture_workspace_baseline` / `get_workspace_diff`；`execute_workflow_step` 执行前自动采集基线（`WorkspaceSnapshot::capture`），执行后由 `baseline.diff(current, root)` 回放 Added / Modified / Deleted 与文件内容。
+- `TaskBoard.tsx` 新增「diff 回放」按钮与文件卡片（A/M/D 徽章 + 内容预览），无基线时首次点击自动设置基线。
+
+回归：`cargo test -p agent-team` 783+11+10 全过、`cargo test -p timeflow-ai` 78 全过（其中 `search::tests::test_search_database_query` 偶发 flaky，Mock embedding 哈希并列所致，复测通过，本轮未改 `timeflow-ai`）、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
+
+## 9. 尚未完成（后续迭代）
+
+- 常驻 ACP 会话；审批决策持久化与策略中心（当前为会话内一次性允许/拒绝，未落盘为规则）。

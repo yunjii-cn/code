@@ -185,6 +185,10 @@ pub fn run() {
             // 流式输出命令（M4.0 D3）
             commands::team::stream_agent_thinking,
             commands::team::cancel_agent_stream,
+            commands::team::set_tool_approval,
+            commands::team::approve_tool_call,
+            commands::team::capture_workspace_baseline,
+            commands::team::get_workspace_diff,
             commands::team::agent_chat,
             commands::team::execute_project_task,
             commands::team::stream_task_progress,

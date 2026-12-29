@@ -6,6 +6,7 @@
 // 语义边界：AgentLoop 是 AW 内部执行器，不派单给其他 AI 工具，
 // 协调/判停/验收/L0 写权威仍归 TK/PM。
 
+use crate::approval::{ApprovalDecision, ApprovalRequest, ToolApprover};
 use crate::error::{Result, TeamError};
 use crate::sessions::{SessionRecord, SessionStore, ToolCallTrace, TurnRecord};
 use crate::stream::{StreamEvent, ToolCallStatus};
@@ -125,6 +126,7 @@ pub struct AgentLoop<'a> {
     config: AgentLoopConfig,
     emitter: Option<EventEmitter>,
     cancel: Option<CancelToken>,
+    approver: Option<Arc<dyn ToolApprover>>,
 }
 
 /// 等待中断令牌；无令牌时永不就绪
@@ -148,6 +150,7 @@ impl<'a> AgentLoop<'a> {
             config,
             emitter: None,
             cancel: None,
+            approver: None,
         }
     }
 
@@ -160,6 +163,12 @@ impl<'a> AgentLoop<'a> {
     /// 绑定中断令牌（前端「停止生成」）
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// 绑定工具审批器（开启后每次工具调用前请求授权）
+    pub fn with_approver(mut self, approver: Arc<dyn ToolApprover>) -> Self {
+        self.approver = Some(approver);
         self
     }
 
@@ -294,73 +303,130 @@ impl<'a> AgentLoop<'a> {
                     tool_name: call.name.clone(),
                     params: parse_tool_params(&arguments),
                 };
-                let t0 = Instant::now();
-                let result = tokio::select! {
-                    res = self.tools.execute(request) => res,
-                    _ = wait_cancel(&self.cancel) => {
-                        self.emit(StreamEvent::ToolCall {
-                            workflow_id: self.config.workflow_id.clone(),
-                            task_id: self.config.task_id.clone(),
-                            role_id: self.config.role_id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments: arguments.clone(),
-                            status: ToolCallStatus::Failed {
-                                error: "已中断".to_string(),
-                            },
-                        });
-                        break;
+                let approval_id = format!("ap_{}_{}", self.config.workflow_id, all_traces.len() + 1);
+                let decision = if let Some(approver) = &self.approver {
+                    let approval_req = ApprovalRequest {
+                        approval_id: approval_id.clone(),
+                        tool_name: call.name.clone(),
+                        params: serde_json::to_value(&request.params).unwrap_or(Value::Null),
+                    };
+                    // 先同步注册决策通道，再发射审批事件，避免前端快速回传时决策丢失
+                    approver.prepare(&approval_req);
+                    self.emit(StreamEvent::ApprovalRequired {
+                        workflow_id: self.config.workflow_id.clone(),
+                        task_id: self.config.task_id.clone(),
+                        approval_id: approval_id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: arguments.clone(),
+                    });
+                    tokio::select! {
+                        res = approver.approve(approval_req) => res?,
+                        _ = wait_cancel(&self.cancel) => {
+                            self.emit(StreamEvent::ToolCall {
+                                workflow_id: self.config.workflow_id.clone(),
+                                task_id: self.config.task_id.clone(),
+                                role_id: self.config.role_id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: arguments.clone(),
+                                status: ToolCallStatus::Failed {
+                                    error: "已中断".to_string(),
+                                },
+                            });
+                            break;
+                        }
                     }
+                } else {
+                    ApprovalDecision::Allow
                 };
-                let duration_ms = t0.elapsed().as_millis() as u64;
 
-                let output = match result {
-                    Ok(resp) => {
-                        let trace = if resp.success {
-                            ToolCallTrace::success(&call.name).with_duration(duration_ms)
-                        } else {
-                            ToolCallTrace::failed(&call.name).with_duration(duration_ms)
-                        };
-                        let body = if resp.success {
-                            resp.output
-                        } else {
-                            format!("工具失败: {}", resp.error)
-                        };
-                        self.emit(StreamEvent::ToolCall {
-                            workflow_id: self.config.workflow_id.clone(),
-                            task_id: self.config.task_id.clone(),
-                            role_id: self.config.role_id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments: arguments.clone(),
-                            status: if resp.success {
-                                ToolCallStatus::Succeeded {
-                                    result_summary: body.chars().take(160).collect(),
-                                }
+                let t0 = Instant::now();
+                let output = if decision == ApprovalDecision::Deny {
+                    let trace = ToolCallTrace::failed(&call.name).with_duration(0);
+                    let body = format!(
+                        "工具 '{}' 被用户拒绝执行（审批 {}），请改用其他方式或说明情况。",
+                        call.name, approval_id
+                    );
+                    self.emit(StreamEvent::ToolCall {
+                        workflow_id: self.config.workflow_id.clone(),
+                        task_id: self.config.task_id.clone(),
+                        role_id: self.config.role_id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: arguments.clone(),
+                        status: ToolCallStatus::Failed {
+                            error: "用户拒绝执行".to_string(),
+                        },
+                    });
+                    turn = turn.with_tool_call(trace.clone());
+                    all_traces.push(trace);
+                    body
+                } else {
+                    let result = tokio::select! {
+                        res = self.tools.execute(request) => res,
+                        _ = wait_cancel(&self.cancel) => {
+                            self.emit(StreamEvent::ToolCall {
+                                workflow_id: self.config.workflow_id.clone(),
+                                task_id: self.config.task_id.clone(),
+                                role_id: self.config.role_id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: arguments.clone(),
+                                status: ToolCallStatus::Failed {
+                                    error: "已中断".to_string(),
+                                },
+                            });
+                            break;
+                        }
+                    };
+                    let duration_ms = t0.elapsed().as_millis() as u64;
+
+                    match result {
+                        Ok(resp) => {
+                            let trace = if resp.success {
+                                ToolCallTrace::success(&call.name).with_duration(duration_ms)
                             } else {
-                                ToolCallStatus::Failed {
-                                    error: resp.error.clone(),
-                                }
-                            },
-                        });
-                        turn = turn.with_tool_call(trace.clone());
-                        all_traces.push(trace);
-                        body
-                    }
-                    Err(err) => {
-                        let trace = ToolCallTrace::failed(&call.name).with_duration(duration_ms);
-                        let body = format!("工具执行异常: {err}");
-                        self.emit(StreamEvent::ToolCall {
-                            workflow_id: self.config.workflow_id.clone(),
-                            task_id: self.config.task_id.clone(),
-                            role_id: self.config.role_id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments: arguments.clone(),
-                            status: ToolCallStatus::Failed {
-                                error: err.to_string(),
-                            },
-                        });
-                        turn = turn.with_tool_call(trace.clone());
-                        all_traces.push(trace);
-                        body
+                                ToolCallTrace::failed(&call.name).with_duration(duration_ms)
+                            };
+                            let body = if resp.success {
+                                resp.output
+                            } else {
+                                format!("工具失败: {}", resp.error)
+                            };
+                            self.emit(StreamEvent::ToolCall {
+                                workflow_id: self.config.workflow_id.clone(),
+                                task_id: self.config.task_id.clone(),
+                                role_id: self.config.role_id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: arguments.clone(),
+                                status: if resp.success {
+                                    ToolCallStatus::Succeeded {
+                                        result_summary: body.chars().take(160).collect(),
+                                    }
+                                } else {
+                                    ToolCallStatus::Failed {
+                                        error: resp.error.clone(),
+                                    }
+                                },
+                            });
+                            turn = turn.with_tool_call(trace.clone());
+                            all_traces.push(trace);
+                            body
+                        }
+                        Err(err) => {
+                            let trace = ToolCallTrace::failed(&call.name).with_duration(duration_ms);
+                            let body = format!("工具执行异常: {err}");
+                            self.emit(StreamEvent::ToolCall {
+                                workflow_id: self.config.workflow_id.clone(),
+                                task_id: self.config.task_id.clone(),
+                                role_id: self.config.role_id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: arguments.clone(),
+                                status: ToolCallStatus::Failed {
+                                    error: err.to_string(),
+                                },
+                            });
+                            turn = turn.with_tool_call(trace.clone());
+                            all_traces.push(trace);
+                            body
+                        }
                     }
                 };
                 let truncated: String = output.chars().take(self.config.max_tool_output_chars).collect();
@@ -566,6 +632,126 @@ mod tests {
         assert_eq!(result.tool_calls.len(), 0);
         assert!(token.is_cancelled());
         assert!(events.lock().unwrap().contains(&"done".to_string()));
+    }
+
+    struct DenyApprover {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ToolApprover for DenyApprover {
+        async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision> {
+            self.seen.lock().unwrap().push(request.tool_name.clone());
+            Ok(ApprovalDecision::Deny)
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_denied_tool_does_not_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FileToolProvider::new(dir.path())));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_clone = events.clone();
+        let emitter: EventEmitter = Arc::new(move |evt| {
+            events_clone.lock().unwrap().push(evt.event_type().to_string());
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let approver = Arc::new(DenyApprover { seen: seen.clone() });
+
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), AgentLoopConfig::default())
+            .with_emitter(emitter)
+            .with_approver(approver);
+        let result = loop_.run("读取 hello.txt").await.unwrap();
+
+        assert_eq!(result.content, "已读取文件内容");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].status, "failed");
+        assert_eq!(*seen.lock().unwrap(), vec!["file/read".to_string()]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "tool_call",
+                "approval_required",
+                "tool_call",
+                "thinking",
+                "done"
+            ]
+        );
+    }
+
+    struct FastChannelApprover {
+        pending: Arc<
+            std::sync::Mutex<
+                HashMap<String, tokio::sync::oneshot::Sender<ApprovalDecision>>,
+            >,
+        >,
+        receivers: std::sync::Mutex<
+            HashMap<String, tokio::sync::oneshot::Receiver<ApprovalDecision>>,
+        >,
+    }
+
+    #[async_trait]
+    impl ToolApprover for FastChannelApprover {
+        fn prepare(&self, request: &ApprovalRequest) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.pending
+                .lock()
+                .unwrap()
+                .insert(request.approval_id.clone(), tx);
+            self.receivers
+                .lock()
+                .unwrap()
+                .insert(request.approval_id.clone(), rx);
+        }
+
+        async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision> {
+            let rx = self.receivers.lock().unwrap().remove(&request.approval_id);
+            match rx {
+                Some(r) => Ok(r.await.unwrap_or(ApprovalDecision::Deny)),
+                None => Ok(ApprovalDecision::Deny),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_fast_approval_reply_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FileToolProvider::new(dir.path())));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let pending = Arc::new(std::sync::Mutex::new(
+            HashMap::<String, tokio::sync::oneshot::Sender<ApprovalDecision>>::new(),
+        ));
+        let emitter_pending = pending.clone();
+        // 前端在事件回调里立即回传决策，必须不丢、不挂起
+        let emitter: EventEmitter = Arc::new(move |evt| {
+            if let StreamEvent::ApprovalRequired { approval_id, .. } = evt {
+                if let Some(tx) = emitter_pending.lock().unwrap().remove(&approval_id) {
+                    let _ = tx.send(ApprovalDecision::Deny);
+                }
+            }
+        });
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), AgentLoopConfig::default())
+            .with_emitter(emitter)
+            .with_approver(Arc::new(FastChannelApprover {
+                pending,
+                receivers: std::sync::Mutex::new(HashMap::new()),
+            }));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            loop_.run("读取 hello.txt"),
+        )
+        .await
+        .expect("审批快速回传不应挂起")
+        .unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].status, "failed");
     }
 
     #[tokio::test]

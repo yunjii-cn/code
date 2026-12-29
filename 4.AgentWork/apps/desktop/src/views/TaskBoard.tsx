@@ -41,6 +41,9 @@ import {
   resetWorkflow,
   executeProjectTask,
   executeWorkflowStep,
+  captureWorkspaceBaseline,
+  getWorkspaceDiff,
+  type WorkspaceDiff,
   type ExecutorResult,
   type StreamEvent,
   type WorkflowOverview,
@@ -102,11 +105,13 @@ export default function TaskBoard() {
   // 最近一次调度动作
   const [lastActions, setLastActions] = useState<ScheduleActionInfo[]>([]);
 
-  // 内部执行后端（Claude Code / OpenCode / Codex）
-  const [executor, setExecutor] = useState<"claude" | "opencode" | "codex">("claude");
+  // 内部执行后端（Claude Code / OpenCode / Codex / 结构化 Coder）
+  const [executor, setExecutor] = useState<"claude" | "opencode" | "codex" | "coder">("claude");
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState<ExecutorResult | null>(null);
   const [stepExecuting, setStepExecuting] = useState(false);
+  /** 工作目录 diff 回放 */
+  const [workspaceDiff, setWorkspaceDiff] = useState<WorkspaceDiff | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -214,6 +219,25 @@ export default function TaskBoard() {
       showMessage("error", String(err));
     } finally {
       setStepExecuting(false);
+    }
+  }
+
+  async function handleWorkspaceDiff() {
+    try {
+      const diff = await getWorkspaceDiff();
+      setWorkspaceDiff(diff);
+      if (diff.files.length === 0) {
+        showMessage("info", "相对基线暂无文件变化");
+      }
+    } catch {
+      // 无基线时先采集一次，再显示空 diff
+      try {
+        const count = await captureWorkspaceBaseline();
+        setWorkspaceDiff({ files: [], truncated: false });
+        showMessage("info", `已设置 diff 基线（${count} 个文件）`);
+      } catch (err) {
+        showMessage("error", String(err));
+      }
     }
   }
 
@@ -434,13 +458,14 @@ export default function TaskBoard() {
               <select
                 value={executor}
                 onChange={(e) =>
-                  setExecutor(e.target.value as "claude" | "opencode" | "codex")
+                  setExecutor(e.target.value as "claude" | "opencode" | "codex" | "coder")
                 }
                 className="bg-zinc-800 text-xs rounded-lg px-2 py-1.5 border border-zinc-700 focus:border-brand-500 focus:outline-none"
               >
                 <option value="claude">Claude Code</option>
                 <option value="opencode">OpenCode</option>
                 <option value="codex">Codex</option>
+                <option value="coder">结构化 Coder（JSON 产物落盘）</option>
               </select>
               <button
                 onClick={handleExecuteStep}
@@ -466,6 +491,13 @@ export default function TaskBoard() {
                   <Play className="w-3.5 h-3.5" />
                 )}
                 <span>执行当前需求</span>
+              </button>
+              <button
+                onClick={handleWorkspaceDiff}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 transition-colors text-xs"
+                title="回放自基线以来的工作目录文件变化"
+              >
+                <span>diff 回放</span>
               </button>
             </div>
             {progress && (
@@ -522,6 +554,39 @@ export default function TaskBoard() {
                     <pre className="text-zinc-500 whitespace-pre-wrap max-h-28 overflow-auto">
                       {rec.output.slice(0, 2000)}
                     </pre>
+                  </div>
+                ))}
+              </div>
+            )}
+            {workspaceDiff && (
+              <div className="space-y-2">
+                <span className="text-xs text-zinc-500">
+                  工作目录 diff 回放（{workspaceDiff.files.length} 个文件
+                  {workspaceDiff.truncated ? " · 已截断" : ""}）
+                </span>
+                {workspaceDiff.files.map((f) => (
+                  <div
+                    key={f.path}
+                    className="rounded-lg bg-zinc-950 border border-zinc-800 p-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={cn(
+                          "font-mono px-1.5 py-0.5 rounded",
+                          f.status === "added" && "bg-green-950 text-green-400",
+                          f.status === "modified" && "bg-amber-950 text-amber-400",
+                          f.status === "deleted" && "bg-red-950 text-red-400"
+                        )}
+                      >
+                        {f.status.toUpperCase()}
+                      </span>
+                      <span className="text-zinc-300">{f.path}</span>
+                    </div>
+                    {f.content && (
+                      <pre className="text-zinc-500 whitespace-pre-wrap max-h-32 overflow-auto">
+                        {f.content.slice(0, 3000)}
+                      </pre>
+                    )}
                   </div>
                 ))}
               </div>

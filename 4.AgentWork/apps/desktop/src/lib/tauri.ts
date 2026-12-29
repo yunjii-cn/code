@@ -543,6 +543,14 @@ export type StreamEvent =
       status: "started" | { succeeded: { result_summary: string } } | { failed: { error: string } };
     }
   | {
+      type: "approval_required";
+      workflow_id: string;
+      task_id: string;
+      approval_id: string;
+      tool_name: string;
+      arguments: string;
+    }
+  | {
       type: "progress";
       workflow_id: string;
       task_id: string;
@@ -586,6 +594,39 @@ export async function streamAgentThinking(
 /** 中断后端 AgentLoop（ChatPanel「停止」按钮） */
 export async function cancelAgentStream(sessionId?: string): Promise<string> {
   return invoke<string>("cancel_agent_stream", { sessionId });
+}
+
+/** 开启 / 关闭工具审批 */
+export async function setToolApproval(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_tool_approval", { enabled });
+}
+
+/** 回传工具审批决策 */
+export async function approveToolCall(
+  approvalId: string,
+  allowed: boolean
+): Promise<boolean> {
+  return invoke<boolean>("approve_tool_call", { approvalId, allowed });
+}
+
+/** 工作目录文件 diff（diff 回放） */
+export interface WorkspaceDiff {
+  files: Array<{
+    path: string;
+    status: "added" | "modified" | "deleted";
+    content: string;
+  }>;
+  truncated: boolean;
+}
+
+/** 采集当前工作目录快照作为 diff 基线，返回文件数 */
+export async function captureWorkspaceBaseline(): Promise<number> {
+  return invoke<number>("capture_workspace_baseline");
+}
+
+/** 回放自基线以来的工作目录文件 diff */
+export async function getWorkspaceDiff(): Promise<WorkspaceDiff> {
+  return invoke<WorkspaceDiff>("get_workspace_diff");
 }
 
 /** 非流式调用 AgentLoop */

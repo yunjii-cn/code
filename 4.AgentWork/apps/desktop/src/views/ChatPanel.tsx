@@ -28,7 +28,7 @@ import {
   ClipboardList,
   Trash2,
 } from "lucide-react";
-import { streamAgentThinking, cancelAgentStream,
+import { streamAgentThinking, cancelAgentStream, setToolApproval, approveToolCall,
   type StreamEvent,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -58,11 +58,18 @@ interface ChatMessage {
 /** 流式事件展示项 */
 interface StreamItem {
   id: string;
-  type: "thinking" | "tool_call" | "progress" | "error" | "done";
+  type: "thinking" | "tool_call" | "approval_required" | "progress" | "error" | "done";
   icon: typeof Brain;
   color: string;
   text: string;
   timestamp: number;
+}
+
+/** 待用户审批的工具调用 */
+interface PendingApproval {
+  approval_id: string;
+  tool_name: string;
+  arguments: string;
 }
 
 /** 任务触发关键词（D4） */
@@ -105,6 +112,9 @@ export default function ChatPanel() {
   const [input, setInput] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamItems, setStreamItems] = useState<StreamItem[]>([]);
+  /** 工具审批开关（开启后每次工具调用需用户允许/拒绝） */
+  const [approvalEnabled, setApprovalEnabled] = useState(false);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   /** 对话轮次（D4 多轮上下文） */
   const [roundCount, setRoundCount] = useState(0);
 
@@ -175,6 +185,28 @@ export default function ChatPanel() {
               ]);
               break;
             }
+            case "approval_required": {
+              setPendingApprovals((prev) => [
+                ...prev,
+                {
+                  approval_id: evt.approval_id,
+                  tool_name: evt.tool_name,
+                  arguments: evt.arguments,
+                },
+              ]);
+              setStreamItems((prev) => [
+                ...prev,
+                {
+                  id: `ap-${evt.approval_id}`,
+                  type: "approval_required",
+                  icon: AlertCircle,
+                  color: "text-amber-400",
+                  text: `等待审批：${evt.tool_name}(${evt.arguments})`,
+                  timestamp: now,
+                },
+              ]);
+              break;
+            }
             case "progress": {
               setStreamItems((prev) => [
                 ...prev,
@@ -217,6 +249,7 @@ export default function ChatPanel() {
               ]);
               // 结束生成状态
               setIsGenerating(false);
+              setPendingApprovals([]);
               // 把流式内容合并为一条 assistant 消息
               setMessages((prev) => {
                 const last = prev[prev.length - 1];
@@ -251,10 +284,33 @@ export default function ChatPanel() {
     };
   }, []);
 
+  /** 回传工具审批决策 */
+  const handleApproval = useCallback(async (approvalId: string, allowed: boolean) => {
+    setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+    try {
+      await approveToolCall(approvalId, allowed);
+    } catch (err) {
+      console.warn("回传审批决策失败:", err);
+    }
+  }, []);
+
+  /** 切换工具审批开关并同步后端 */
+  const handleToggleApproval = useCallback(async (enabled: boolean) => {
+    setApprovalEnabled(enabled);
+    try {
+      await setToolApproval(enabled);
+    } catch (err) {
+      console.warn("设置工具审批失败:", err);
+    }
+  }, []);
+
   /** 发送消息 */
   const handleSend = useCallback(async () => {
     const trimmed = input.trim();
     if (!trimmed || isGenerating) return;
+
+    // 发送前同步审批开关到后端，避免前后端状态不一致
+    void setToolApproval(approvalEnabled).catch(() => {});
 
     // 检测任务触发（D4）
     const shouldTriggerTask = detectTaskTrigger(trimmed);
@@ -325,13 +381,14 @@ export default function ChatPanel() {
         return prev;
       });
     }
-  }, [input, isGenerating, navigate]);
+  }, [input, isGenerating, navigate, approvalEnabled]);
 
   /** 中断生成（同步中断后端 AgentLoop，而非仅改前端状态） */
   const handleStop = useCallback(() => {
     cancelRef.current = true;
     void cancelAgentStream(runIdRef.current).catch(() => {});
     setIsGenerating(false);
+    setPendingApprovals([]);
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last?.streaming) {
@@ -471,6 +528,40 @@ export default function ChatPanel() {
             </div>
           </div>
         )}
+
+        {/* 待审批工具调用卡片 */}
+        {pendingApprovals.length > 0 && (
+          <div className="ml-11 mt-3 space-y-2 border-l-2 border-amber-500/50 pl-4">
+            {pendingApprovals.map((ap) => (
+              <div
+                key={ap.approval_id}
+                className="rounded-xl bg-zinc-900 border border-amber-500/40 p-3 text-xs space-y-2"
+              >
+                <div className="flex items-center gap-2 text-amber-400">
+                  <AlertCircle className="w-4 h-4" />
+                  <span>工具调用需要授权：{ap.tool_name}</span>
+                </div>
+                <pre className="text-zinc-500 whitespace-pre-wrap max-h-24 overflow-auto">
+                  {ap.arguments.slice(0, 1000)}
+                </pre>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => void handleApproval(ap.approval_id, true)}
+                    className="px-2.5 py-1 rounded-lg bg-green-700 hover:bg-green-600 text-white"
+                  >
+                    允许
+                  </button>
+                  <button
+                    onClick={() => void handleApproval(ap.approval_id, false)}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300"
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 输入区 */}
@@ -519,9 +610,18 @@ export default function ChatPanel() {
             </button>
           )}
         </div>
-        <p className="mt-2 text-xs text-zinc-600">
-          {t("chat.footer", { n: 6 })}
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 text-xs text-zinc-600">
+          <p>{t("chat.footer", { n: 6 })}</p>
+          <label className="flex items-center gap-1.5 cursor-pointer text-zinc-400">
+            <input
+              type="checkbox"
+              checked={approvalEnabled}
+              onChange={(e) => void handleToggleApproval(e.target.checked)}
+              className="accent-brand-500"
+            />
+            工具审批（写操作需确认）
+          </label>
+        </div>
       </div>
     </div>
   );

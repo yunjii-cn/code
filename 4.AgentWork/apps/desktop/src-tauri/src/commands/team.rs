@@ -83,6 +83,19 @@ pub struct TeamState {
     pub multi_entry: Mutex<MultiEntryRegistry>,
     /// 进行中的 AgentLoop 中断令牌（key = 前端会话/run ID）
     pub agent_cancels: Mutex<std::collections::HashMap<String, agent_team::CancelToken>>,
+    /// 待用户审批的工具调用（approval_id → oneshot 决策发送者）
+    pub approvals: std::sync::Arc<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                tokio::sync::oneshot::Sender<agent_team::ApprovalDecision>,
+            >,
+        >,
+    >,
+    /// 是否开启工具审批（默认关闭，避免无交互时挂起）
+    pub approval_enabled: std::sync::atomic::AtomicBool,
+    /// diff 回放的基线快照（执行前自动采集）
+    pub snapshot_baseline: Mutex<Option<agent_team::WorkspaceSnapshot>>,
 }
 
 impl Default for TeamState {
@@ -95,7 +108,66 @@ impl Default for TeamState {
             skill_registry: Mutex::new(agent_team::SkillRegistry::default()),
             multi_entry: Mutex::new(MultiEntryRegistry::new()),
             agent_cancels: Mutex::new(std::collections::HashMap::new()),
+            approvals: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            approval_enabled: std::sync::atomic::AtomicBool::new(false),
+            snapshot_baseline: Mutex::new(None),
         }
+    }
+}
+
+/// 桌面端工具审批桥：AgentLoop 发 `approval_required` 事件后，等待前端回传决策
+struct DesktopApprover {
+    approvals: std::sync::Arc<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                tokio::sync::oneshot::Sender<agent_team::ApprovalDecision>,
+            >,
+        >,
+    >,
+    receivers: Mutex<
+        std::collections::HashMap<
+            String,
+            tokio::sync::oneshot::Receiver<agent_team::ApprovalDecision>,
+        >,
+    >,
+}
+
+impl agent_team::ToolApprover for DesktopApprover {
+    fn prepare(&self, request: &agent_team::ApprovalRequest) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.approvals
+            .lock()
+            .unwrap()
+            .insert(request.approval_id.clone(), tx);
+        self.receivers
+            .lock()
+            .unwrap()
+            .insert(request.approval_id.clone(), rx);
+    }
+
+    fn approve<'life0, 'async_trait>(
+        &'life0 self,
+        request: agent_team::ApprovalRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = agent_team::Result<agent_team::ApprovalDecision>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let rx = self.receivers.lock().unwrap().remove(&request.approval_id);
+            // 前端未响应 / channel 关闭时默认拒绝，避免危险写操作静默放行
+            match rx {
+                Some(r) => Ok(r.await.unwrap_or(agent_team::ApprovalDecision::Deny)),
+                None => Ok(agent_team::ApprovalDecision::Deny),
+            }
+        })
     }
 }
 
@@ -1523,13 +1595,101 @@ pub async fn stream_agent_thinking(
     let key = session_id.unwrap_or_else(|| "default".to_string());
     let token = agent_team::CancelToken::new();
     state.team.agent_cancels.lock().unwrap().insert(key.clone(), token.clone());
-    let loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config)
+    let mut loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config)
         .with_emitter(emitter)
         .with_cancel(token);
+    let approval_on = state
+        .team
+        .approval_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if approval_on {
+        let approvals = std::sync::Arc::clone(&state.team.approvals);
+        loop_ = loop_.with_approver(std::sync::Arc::new(DesktopApprover {
+            approvals,
+            receivers: Mutex::new(std::collections::HashMap::new()),
+        }));
+    }
     let result = loop_.run(&requirement).await;
     state.team.agent_cancels.lock().unwrap().remove(&key);
+    state.team.approvals.lock().unwrap().clear();
     let result = result.map_err(|e| crate::AppError::Other(e.to_string()))?;
     Ok(result.content)
+}
+
+/// 开启 / 关闭工具审批（开启后 AgentLoop 的每次工具调用都需要用户允许）
+#[tauri::command]
+pub async fn set_tool_approval(
+    enabled: bool,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    state
+        .team
+        .approval_enabled
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if !enabled {
+        state.team.approvals.lock().unwrap().clear();
+    }
+    Ok(enabled)
+}
+
+/// 回传工具审批决策（approval_id 来自 approval_required 事件）
+#[tauri::command]
+pub async fn approve_tool_call(
+    approval_id: String,
+    allowed: bool,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    let tx = state.team.approvals.lock().unwrap().remove(&approval_id);
+    match tx {
+        Some(tx) => {
+            let decision = if allowed {
+                agent_team::ApprovalDecision::Allow
+            } else {
+                agent_team::ApprovalDecision::Deny
+            };
+            let _ = tx.send(decision);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// 采集当前工作目录快照作为 diff 回放基线，返回文件数
+#[tauri::command]
+pub async fn capture_workspace_baseline(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<usize> {
+    let root = state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir());
+    let snapshot = agent_team::WorkspaceSnapshot::capture(&root);
+    let count = snapshot.files.len();
+    *state.team.snapshot_baseline.lock().unwrap() = Some(snapshot);
+    Ok(count)
+}
+
+/// 回放自基线以来的工作目录文件 diff（Added / Modified / Deleted + 内容）
+#[tauri::command]
+pub async fn get_workspace_diff(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::WorkspaceDiff> {
+    let root = state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir());
+    let baseline = state.team.snapshot_baseline.lock().unwrap().clone();
+    let baseline = baseline.ok_or_else(|| {
+        crate::AppError::Other("尚未采集基线快照，请先执行任务或点击「设置 diff 基线」".to_string())
+    })?;
+    let current = agent_team::WorkspaceSnapshot::capture(&root);
+    Ok(baseline.diff(&current, &root))
 }
 
 /// 中断指定会话的后端 AgentLoop（ChatPanel「停止」按钮）
@@ -1607,9 +1767,30 @@ fn ensure_opencode_config(base_url: &str, model: &str) -> AppResult<std::path::P
     Ok(path)
 }
 
+/// 构造结构化 Coder（executor="coder"：由当前 LLM 产出 CodeArtifact 并落盘）
+fn build_coder(cfg: &timeflow_ai::AiConfig) -> AppResult<std::sync::Arc<agent_team::Coder>> {
+    let engine = timeflow_ai::create_engine(cfg.clone()).map_err(|e| crate::AppError::Ai(e))?;
+    let role = agent_team::Role {
+        id: "coder".to_string(),
+        name: "代码工程师".to_string(),
+        description: "结构化代码产物执行后端（JSON CodeArtifact → 工作目录落盘）".to_string(),
+        model: cfg.model.clone(),
+        model_fallback: vec![],
+        skills: vec![],
+        knowledge: vec![],
+        permissions: vec!["file/write".to_string()],
+        system_prompt: None,
+    };
+    Ok(std::sync::Arc::new(agent_team::Coder::new(
+        role,
+        engine,
+        cfg.model.clone(),
+    )))
+}
+
 /// 通过内部执行器适配层执行项目开发任务
 ///
-/// `executor` 支持 claude / opencode / codex；这是 AW 执行任务时选用的内部后端，
+/// `executor` 支持 claude / opencode / codex / coder；这是 AW 执行任务时选用的内部后端，
 /// 不是把任务派给另一个 AI 协调者。工作目录限制在 repo_path 之内。
 #[tauri::command]
 pub async fn execute_project_task(
@@ -1619,6 +1800,34 @@ pub async fn execute_project_task(
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<agent_team::ExecutorResult> {
     let options = build_dag_options(&executor, cwd.as_deref(), &state)?;
+    if let Some(coder) = &options.artifact_coder {
+        let t0 = std::time::Instant::now();
+        let mut task = agent_team::Task::new("direct-coder", "执行当前需求", "coder");
+        task.description = prompt.clone();
+        let artifact = coder
+            .execute(&task, &agent_team::AgentContext::default())
+            .await
+            .map_err(|e| crate::AppError::Other(format!("结构化 Coder 生成失败: {e}")))?;
+        let written = coder
+            .write_artifact(&artifact, &options.cwd)
+            .map_err(|e| crate::AppError::Other(format!("结构化 Coder 落盘失败: {e}")))?;
+        let files: Vec<String> = written
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        return Ok(agent_team::ExecutorResult {
+            kind: "coder".to_string(),
+            output: format!(
+                "{}\n\n落盘文件（{}）：\n{}",
+                artifact.summary,
+                files.len(),
+                files.join("\n")
+            ),
+            exit_code: Some(0),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            command: "coder:structured-artifact".to_string(),
+        });
+    }
     let req = agent_team::ExecutorRequest {
         kind: options.kind,
         prompt,
@@ -1640,9 +1849,17 @@ fn build_dag_options(
     cwd: Option<&str>,
     state: &tauri::State<'_, crate::AppState>,
 ) -> AppResult<DagExecutionOptions> {
-    let kind = agent_team::ExecutorKind::parse_lossy(executor).ok_or_else(|| {
-        crate::AppError::Other(format!("未知执行器: {executor}（支持 claude / opencode / codex）"))
-    })?;
+    let is_coder = executor == "coder";
+    let kind = if is_coder {
+        // 结构化 Coder 不经 CLI 后端，此字段仅作类型占位；apply_result 会优先显示 "coder"
+        agent_team::ExecutorKind::ClaudeCode
+    } else {
+        agent_team::ExecutorKind::parse_lossy(executor).ok_or_else(|| {
+            crate::AppError::Other(format!(
+                "未知执行器: {executor}（支持 claude / opencode / codex / coder）"
+            ))
+        })?
+    };
     let cfg = state.ai_config.lock().unwrap().clone();
     let root = state
         .repo_path
@@ -1662,6 +1879,11 @@ fn build_dag_options(
         let path = ensure_opencode_config(&cfg.base_url, &cfg.model)?;
         extra_env.insert("OPENCODE_CONFIG".to_string(), path.to_string_lossy().to_string());
     }
+    let artifact_coder = if is_coder {
+        Some(build_coder(&cfg)?)
+    } else {
+        None
+    };
     Ok(DagExecutionOptions {
         kind,
         cwd: work_dir,
@@ -1672,7 +1894,7 @@ fn build_dag_options(
         extra_env,
         event_sink: None,
         reviewer: None,
-        artifact_coder: None,
+        artifact_coder,
         capture_snapshot: true,
     })
 }
@@ -1686,6 +1908,9 @@ pub async fn execute_workflow_step(
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<WorkflowOverview> {
     let mut options = build_dag_options(&executor, None, &state)?;
+    // 执行前采集工作目录基线，执行完成后可回放本次真实文件 diff
+    *state.team.snapshot_baseline.lock().unwrap() =
+        Some(agent_team::WorkspaceSnapshot::capture(&options.cwd));
     options.event_sink = Some(std::sync::Arc::new(move |evt| {
         let _ = app_handle.emit("agent_stream", &evt);
     }));

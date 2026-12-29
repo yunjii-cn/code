@@ -49,6 +49,20 @@ pub enum StreamEvent {
         status: ToolCallStatus,
     },
 
+    /// 工具调用需要用户审批（仅开启审批模式时发射）
+    ApprovalRequired {
+        /// 工作流 ID
+        workflow_id: String,
+        /// 任务 ID
+        task_id: String,
+        /// 审批 ID（回传 approve_tool_call 命令）
+        approval_id: String,
+        /// 工具名称
+        tool_name: String,
+        /// 工具参数（JSON 字符串）
+        arguments: String,
+    },
+
     /// 进度更新（任务状态变化）
     Progress {
         /// 工作流 ID
@@ -108,6 +122,7 @@ impl StreamEvent {
         match self {
             Self::Thinking { .. } => "thinking",
             Self::ToolCall { .. } => "tool_call",
+            Self::ApprovalRequired { .. } => "approval_required",
             Self::Progress { .. } => "progress",
             Self::Error { .. } => "error",
             Self::Done { .. } => "done",
@@ -119,6 +134,7 @@ impl StreamEvent {
         match self {
             Self::Thinking { workflow_id, .. }
             | Self::ToolCall { workflow_id, .. }
+            | Self::ApprovalRequired { workflow_id, .. }
             | Self::Progress { workflow_id, .. }
             | Self::Error { workflow_id, .. }
             | Self::Done { workflow_id, .. } => workflow_id,
@@ -129,7 +145,9 @@ impl StreamEvent {
     pub fn task_id(&self) -> Option<&str> {
         match self {
             Self::Thinking { task_id, .. } | Self::Error { task_id, .. } => task_id.as_deref(),
-            Self::ToolCall { task_id, .. } | Self::Progress { task_id, .. } => Some(task_id),
+            Self::ToolCall { task_id, .. }
+            | Self::ApprovalRequired { task_id, .. }
+            | Self::Progress { task_id, .. } => Some(task_id),
             Self::Done { .. } => None,
         }
     }
