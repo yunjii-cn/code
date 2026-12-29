@@ -24,8 +24,10 @@ mod classify;
 mod embedding;
 mod search;
 mod candidate;
+mod tools;
 
 pub use error::{AiError, Result};
+pub use tools::{LlmStreamEvent, ToolCall, ToolDefinition};
 pub use llm::{LlmEngine, LlmMessage, LlmResponse, OpenAiEngine, OllamaEngine, MockEngine, create_engine};
 pub use prompts::{build_commit_msg_prompt, build_summary_prompt, build_classify_prompt, ConventionalCommit, CommitType};
 pub use commit_msg::{CommitMsgGenerator, format_diff, format_file_changes};

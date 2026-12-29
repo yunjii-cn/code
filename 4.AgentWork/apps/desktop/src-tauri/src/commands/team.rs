@@ -1412,76 +1412,176 @@ pub async fn execute_tool_full(
 
 // ===== 流式输出（M4.0 D3）=====
 
-/// 流式推送 Agent 思考过程
+/// 对话结果（非流式入口返回）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AgentChatResult {
+    /// 最终文本答复
+    pub content: String,
+    /// 工具迭代轮次
+    pub rounds: usize,
+    /// 工具调用次数
+    pub tool_calls: usize,
+    /// 累计 token
+    pub total_tokens: u64,
+    /// 耗时（毫秒）
+    pub elapsed_ms: u64,
+}
+
+/// 构造真实 AgentLoop 所需的引擎、工具注册表与配置
+fn prepare_agent_context(
+    state: &tauri::State<'_, crate::AppState>,
+) -> AppResult<(
+    Box<dyn timeflow_ai::LlmEngine>,
+    std::sync::Arc<agent_team::ToolRegistry>,
+    agent_team::AgentLoopConfig,
+)> {
+    let cfg = state.ai_config.lock().unwrap().clone();
+    let engine = timeflow_ai::create_engine(cfg).map_err(|e| crate::AppError::Ai(e))?;
+
+    let root = state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir());
+
+    let mut registry = agent_team::ToolRegistry::new();
+    registry.register(std::sync::Arc::new(agent_team::FileToolProvider::new(&root)));
+
+    let config = agent_team::AgentLoopConfig {
+        workflow_id: format!("wf_agent_{}", chrono::Utc::now().timestamp_millis()),
+        task_id: "chat".to_string(),
+        role_id: "assistant".to_string(),
+        system_prompt: None,
+        max_rounds: 8,
+        max_tool_output_chars: 8000,
+        session_db: Some(root.join(".aw").join("sessions").join("state.db")),
+    };
+    Ok((engine, std::sync::Arc::new(registry), config))
+}
+
+/// 流式推送 Agent 思考过程（真实 LLM + 工具调用）
 ///
-/// MVP 实现：模拟 Orchestrator 拆解需求的过程，分段推送 thinking 事件。
-/// 真实 LLM 集成在 M4.0 D4 ChatPanel 中实现。
-///
-/// 前端监听 `agent_stream` 事件：
-/// ```ts
-/// import { listen } from "@tauri-apps/api/event";
-/// listen<StreamEvent>("agent_stream", (e) => {
-///   console.log(e.payload.type, e.payload);
-/// });
-/// ```
+/// 通过 AgentLoop 调用已配置的 LlmEngine（支持 tools / SSE 流式），
+/// 真实执行 ToolRegistry 中的文件工具，并把 thinking / tool_call / done
+/// 事件推送到前端 `agent_stream` 通道；会话与 tool_traces 落盘到 `<root>/.aw/sessions/state.db`。
 #[tauri::command]
 pub async fn stream_agent_thinking(
     requirement: String,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<String> {
-    use agent_team::StreamEvent;
-    use std::time::Instant;
+    let (engine, tools, config) = prepare_agent_context(&state)?;
+    let emitter: agent_team::EventEmitter = std::sync::Arc::new(move |evt| {
+        let _ = app_handle.emit("agent_stream", &evt);
+    });
+    let loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config).with_emitter(emitter);
+    let result = loop_.run(&requirement).await.map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(result.content)
+}
 
-    let workflow_id = format!("wf_stream_{}", chrono::Utc::now().timestamp_millis());
-    let start = Instant::now();
+/// 非流式调用真实 AgentLoop（供测试与脚本化调用）
+#[tauri::command]
+pub async fn agent_chat(
+    prompt: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<AgentChatResult> {
+    let (engine, tools, config) = prepare_agent_context(&state)?;
+    let loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config);
+    let result = loop_.run(&prompt).await.map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(AgentChatResult {
+        content: result.content,
+        rounds: result.rounds,
+        tool_calls: result.tool_calls.len(),
+        total_tokens: result.total_tokens,
+        elapsed_ms: result.elapsed_ms,
+    })
+}
 
-    // 获取当前工作流 ID（如果已规划）
-    let wf_id = {
-        let wf = state.team.workflow.lock().unwrap();
-        wf.workflow_id.clone().unwrap_or_else(|| workflow_id.clone())
+/// 为 OpenCode 写入本地模型配置（钉死 1.19.6 V1 结构，指向当前 AI 端点）
+fn ensure_opencode_config(base_url: &str, model: &str) -> AppResult<std::path::PathBuf> {
+    let dir = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("ai.yunji.agentwork");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| crate::AppError::Other(format!("创建配置目录失败: {e}")))?;
+    let path = dir.join("opencode.json");
+    let cfg = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "model": format!("strata/{model}"),
+        "small_model": format!("strata/{model}"),
+        "autoupdate": false,
+        "compaction": { "auto": true, "buffer": 13672 },
+        "share": "disabled",
+        "provider": {
+            "strata": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Strata (local)",
+                "options": { "baseURL": base_url, "apiKey": "strata-local" },
+                "models": {
+                    model: {
+                        "name": "Qwen4 / local compatible",
+                        "tool_call": true,
+                        "reasoning": true,
+                        "limit": { "context": 32768, "input": 28672, "output": 4096 }
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap())
+        .map_err(|e| crate::AppError::Other(format!("写入 OpenCode 配置失败: {e}")))?;
+    Ok(path)
+}
+
+/// 通过内部执行器适配层执行项目开发任务
+///
+/// `executor` 支持 claude / opencode / codex；这是 AW 执行任务时选用的内部后端，
+/// 不是把任务派给另一个 AI 协调者。工作目录限制在 repo_path 之内。
+#[tauri::command]
+pub async fn execute_project_task(
+    executor: String,
+    prompt: String,
+    cwd: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::ExecutorResult> {
+    let kind = agent_team::ExecutorKind::parse_lossy(&executor).ok_or_else(|| {
+        crate::AppError::Other(format!("未知执行器: {executor}（支持 claude / opencode / codex）"))
+    })?;
+    let cfg = state.ai_config.lock().unwrap().clone();
+    let root = state
+        .repo_path
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir());
+    let work_dir = match cwd {
+        Some(path) => agent_team::ensure_within_root(&root, std::path::Path::new(&path))
+            .map_err(|e| crate::AppError::Other(e.to_string()))?,
+        None => root.clone(),
     };
 
-    // 模拟 Orchestrator 思考过程（分段推送）
-    let thinking_steps = vec![
-        "正在分析需求...",
-        "识别关键任务...",
-        "生成任务依赖图...",
-        "分配角色...",
-        "工作流规划完成。",
-    ];
-
-    let mut accumulated = 0usize;
-    for step in &thinking_steps {
-        accumulated += step.chars().count();
-        let event = StreamEvent::thinking(
-            &wf_id,
-            None,
-            "orchestrator",
-            *step,
-            accumulated,
-        );
-        app_handle.emit("agent_stream", &event).map_err(|e| {
-            crate::AppError::Other(format!("推送事件失败: {e}"))
-        })?;
-        // 模拟思考延迟（200ms）
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut extra_env = std::collections::HashMap::new();
+    if kind == agent_team::ExecutorKind::OpenCode {
+        let path = ensure_opencode_config(&cfg.base_url, &cfg.model)?;
+        extra_env.insert("OPENCODE_CONFIG".to_string(), path.to_string_lossy().to_string());
     }
-
-    // 推送完成事件
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let done_event = StreamEvent::done(
-        &wf_id,
-        elapsed_ms,
-        0,
-        0,
-        format!("需求「{requirement}」的思考过程已推送完毕"),
-    );
-    app_handle.emit("agent_stream", &done_event).map_err(|e| {
-        crate::AppError::Other(format!("推送完成事件失败: {e}"))
-    })?;
-
-    Ok(wf_id)
+    let req = agent_team::ExecutorRequest {
+        kind,
+        prompt,
+        cwd: work_dir,
+        base_url: cfg.base_url,
+        model: cfg.model,
+        context_tokens: 32768,
+        timeout_secs: 600,
+        extra_env,
+    };
+    agent_team::ExecutorAdapter::run(req)
+        .await
+        .map_err(|e| crate::AppError::Other(e.to_string()))
 }
 
 /// 流式推送任务执行进度

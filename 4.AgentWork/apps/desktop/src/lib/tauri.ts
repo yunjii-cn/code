@@ -538,9 +538,41 @@ export type StreamEvent =
       summary: string;
     };
 
-/** 流式推送 Agent 思考过程 */
+/** AgentLoop 非流式结果 */
+export interface AgentChatResult {
+  content: string;
+  rounds: number;
+  tool_calls: number;
+  total_tokens: number;
+  elapsed_ms: number;
+}
+
+/** 流式推送 Agent 思考过程（真实 LLM + 工具调用） */
 export async function streamAgentThinking(requirement: string): Promise<string> {
   return invoke<string>("stream_agent_thinking", { requirement });
+}
+
+/** 非流式调用 AgentLoop */
+export async function agentChat(prompt: string): Promise<AgentChatResult> {
+  return invoke<AgentChatResult>("agent_chat", { prompt });
+}
+
+/** 内部执行器结果 */
+export interface ExecutorResult {
+  kind: string;
+  output: string;
+  exit_code: number | null;
+  elapsed_ms: number;
+  command: string;
+}
+
+/** 通过内部执行器适配层执行项目开发任务 */
+export async function executeProjectTask(
+  executor: string,
+  prompt: string,
+  cwd?: string
+): Promise<ExecutorResult> {
+  return invoke<ExecutorResult>("execute_project_task", { executor, prompt, cwd });
 }
 
 /** 流式推送任务执行进度 */

@@ -95,12 +95,13 @@ cargo run -p agent-team --example local_qwen_smoke -- "用一句话说明：Rust
 | 能力 | 现状 | 说明 |
 |---|---|---|
 | 单轮文本生成（Chat / brain-api / Team worker） | ✅ 已通 | 上面两条链路实测 |
-| 流式输出 | ❌ | `timeflow-ai` 的 OpenAiEngine `stream:false`；`stream_agent_thinking` 是硬编码模拟 |
-| 工具调用 / 自主执行 | ❌ | 请求体无 `tools`；`ToolRegistry` / `FileToolProvider` / `mcp_client` 未接入 agent 循环；`Coder` 产物未落盘 |
-| 上下文长度 | ⚠️ 32768 | 编码 Agent 类客户端（OpenCode/Claude Code）系统提示词会占 7–15K |
+| 流式输出 | ✅ 2026-12-29 已通 | `LlmEngine::chat_stream_with_tools` 解析 SSE，`AgentLoop` 推真实 `agent_stream` 事件；`stream_task_progress` 仍模拟 |
+| 工具调用 / 自主执行 | ✅ 2026-12-29 已通 | `AgentLoop` 接 `LlmEngine` tools + `ToolRegistry`，`StreamEvent` 与 `SessionStore` 落盘；实测本地 Qwen4 调用 `file/read` 1334ms 通过。详见 `docs/EXECUTION-LAYER.md` |
+| 项目开发执行后端 | ✅ 2026-12-29 已通 | `ExecutorAdapter` 封装 Claude Code / OpenCode / Codex 作为 AW 内部后端（非派给其他协调者），Claude 实测 7393ms 改文件并验证通过 |
+| 上下文长度 | ⚠️ 32768 | 编码 Agent 类客户端（OpenCode/Claude Code）系统提示词会占 7–15K；Claude 需 `CLAUDE_CODE_SIMPLE=1` |
 | 与 ComfyUI 共存 | ⚠️ | 单卡 24GB，跑模型前需停 ComfyUI 或走 GPU 令牌交接 |
 
-结论：AW 适合当「任务台面/编排/审计」；当前做项目级自主编码任务，执行器仍应交给 OpenCode / Claude Code（或 Cherry Studio 当门面）。什么时候自研 agent loop，见 2026-12-28 评估记录。
+结论更新（2026-12-29）：AW 已具备 L2 自主执行层与内部 CLI 执行后端，通用对话与项目开发均可走真实链路；DAG 自动派发仍是下一阶段工作。详见 `docs/EXECUTION-LAYER.md`。
 
 ## 5. 回退
 

@@ -10,8 +10,8 @@
 //   6. 任务触发（聊天里说"修这个"/"创建任务"→ 跳转 TaskBoard）（D4）
 //   7. 消息状态（发送中 / 已发送 / 失败）（D4）
 //
-// MVP 阶段：调用 stream_agent_thinking 模拟流式输出
-// D4 阶段：多轮对话上下文 + 任务触发 + 消息状态
+// 执行层：stream_agent_thinking 调用真实 AgentLoop（LlmEngine tools + ToolRegistry），
+// 推送真实 thinking / tool_call / done 事件；D4 阶段保留多轮上下文 + 任务触发 + 消息状态
 
 import { useEffect, useState, useRef, useCallback } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";

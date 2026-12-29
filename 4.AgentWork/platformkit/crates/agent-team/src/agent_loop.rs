@@ -1,0 +1,438 @@
+// 自主 Agent 执行循环（AW L2 执行层）
+//
+// 把 LlmEngine（tools + stream）、ToolRegistry（工具执行）、StreamEvent（前端事件）
+// 与 SessionStore（会话与 tool_traces 落盘）串成闭环。
+//
+// 语义边界：AgentLoop 是 AW 内部执行器，不派单给其他 AI 工具，
+// 协调/判停/验收/L0 写权威仍归 TK/PM。
+
+use crate::error::{Result, TeamError};
+use crate::sessions::{SessionRecord, SessionStore, ToolCallTrace, TurnRecord};
+use crate::stream::{StreamEvent, ToolCallStatus};
+use crate::tool_provider::{ToolRegistry, ToolRequest};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use timeflow_ai::{LlmEngine, LlmMessage, LlmStreamEvent};
+use tokio::sync::mpsc;
+
+/// Agent 循环配置
+#[derive(Debug, Clone)]
+pub struct AgentLoopConfig {
+    /// 工作流 / 会话 ID
+    pub workflow_id: String,
+    /// 任务 ID（用于流式事件）
+    pub task_id: String,
+    /// 角色 ID（用于流式事件与会话归属）
+    pub role_id: String,
+    /// 自定义 system 提示词（None 时使用内置模板）
+    pub system_prompt: Option<String>,
+    /// 最大工具迭代轮次（防止无限循环）
+    pub max_rounds: usize,
+    /// 单次工具输出最大字符数（防止撑爆上下文）
+    pub max_tool_output_chars: usize,
+    /// 会话 SQLite 路径（None 则只在内存返回）
+    pub session_db: Option<PathBuf>,
+}
+
+impl Default for AgentLoopConfig {
+    fn default() -> Self {
+        Self {
+            workflow_id: format!("wf_agent_{}", chrono::Utc::now().timestamp_millis()),
+            task_id: "chat".to_string(),
+            role_id: "assistant".to_string(),
+            system_prompt: None,
+            max_rounds: 8,
+            max_tool_output_chars: 8000,
+            session_db: None,
+        }
+    }
+}
+
+/// Agent 循环执行结果
+#[derive(Debug, Clone)]
+pub struct AgentLoopResult {
+    /// 最终文本答复
+    pub content: String,
+    /// 实际迭代轮次
+    pub rounds: usize,
+    /// 全部工具调用轨迹
+    pub tool_calls: Vec<ToolCallTrace>,
+    /// 会话记录（含 turns 与工具调用）
+    pub session: SessionRecord,
+    /// 累计 token 消耗
+    pub total_tokens: u64,
+    /// 耗时（毫秒）
+    pub elapsed_ms: u64,
+}
+
+/// 流式事件发射器
+pub type EventEmitter = Arc<dyn Fn(StreamEvent) + Send + Sync>;
+
+/// 自主 Agent 执行循环
+pub struct AgentLoop<'a> {
+    engine: &'a dyn LlmEngine,
+    tools: Arc<ToolRegistry>,
+    config: AgentLoopConfig,
+    emitter: Option<EventEmitter>,
+}
+
+impl<'a> AgentLoop<'a> {
+    /// 创建执行循环
+    pub fn new(
+        engine: &'a dyn LlmEngine,
+        tools: Arc<ToolRegistry>,
+        config: AgentLoopConfig,
+    ) -> Self {
+        Self {
+            engine,
+            tools,
+            config,
+            emitter: None,
+        }
+    }
+
+    /// 设置事件发射器（如 Tauri `app_handle.emit`）
+    pub fn with_emitter(mut self, emitter: EventEmitter) -> Self {
+        self.emitter = Some(emitter);
+        self
+    }
+
+    fn emit(&self, event: StreamEvent) {
+        if let Some(emitter) = &self.emitter {
+            emitter(event);
+        }
+    }
+
+    fn system_prompt(&self) -> String {
+        if let Some(custom) = &self.config.system_prompt {
+            return custom.clone();
+        }
+        let names = self
+            .tools
+            .tool_definitions()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "你运行在 AgentWork（云集智能体工作台）中，当前角色：{}。\n\
+             可用工具：{}。\n\
+             需要读写文件或调用工具时，按 function-calling 格式返回 tool_calls；\
+             不需要工具时直接给出简洁的中文最终答复。",
+            self.config.role_id,
+            if names.is_empty() { "无".to_string() } else { names }
+        )
+    }
+
+    /// 执行用户任务，直到模型给出最终答复或达到轮次上限
+    pub async fn run(&self, prompt: &str) -> Result<AgentLoopResult> {
+        let started = Instant::now();
+        let tool_defs = self.tools.tool_definitions();
+        let mut messages = vec![
+            LlmMessage::system(self.system_prompt()),
+            LlmMessage::user(prompt),
+        ];
+        let mut session = SessionRecord::new(&self.config.workflow_id)
+            .with_employee(&self.config.role_id)
+            .with_title(prompt.chars().take(80).collect::<String>());
+        let mut all_traces = Vec::new();
+        let mut total_tokens = 0u64;
+        let mut accumulated_len = 0usize;
+        let mut final_content = String::new();
+        let mut rounds = 0usize;
+
+        for round in 1..=self.config.max_rounds {
+            rounds = round;
+            let (tx, mut rx) = mpsc::channel(64);
+            let collector = tokio::spawn(async move {
+                let mut text = String::new();
+                while let Some(event) = rx.recv().await {
+                    if let LlmStreamEvent::Delta(delta) = event {
+                        text.push_str(&delta);
+                    }
+                }
+                text
+            });
+
+            let response = match self
+                .engine
+                .chat_stream_with_tools(messages.clone(), tool_defs.clone(), tx)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.emit(StreamEvent::Error {
+                        workflow_id: self.config.workflow_id.clone(),
+                        task_id: Some(self.config.task_id.clone()),
+                        message: err.to_string(),
+                        retryable: false,
+                    });
+                    return Err(TeamError::Other(format!("AgentLoop 模型调用失败: {err}")));
+                }
+            };
+            let streamed = collector.await.unwrap_or_default();
+            let text = if !streamed.is_empty() {
+                streamed
+            } else {
+                response.content.clone()
+            };
+            let round_tokens = response.total_tokens.unwrap_or(0) as u64;
+            total_tokens += round_tokens;
+
+            if !text.trim().is_empty() {
+                accumulated_len += text.chars().count();
+                self.emit(StreamEvent::Thinking {
+                    workflow_id: self.config.workflow_id.clone(),
+                    task_id: Some(self.config.task_id.clone()),
+                    role_id: self.config.role_id.clone(),
+                    delta: text.clone(),
+                    accumulated_len,
+                });
+            }
+
+            let mut turn = TurnRecord::new("assistant", &text).with_tokens(round_tokens);
+            if response.tool_calls.is_empty() {
+                final_content = text;
+                session.push_turn(turn);
+                break;
+            }
+
+            messages.push(LlmMessage::assistant_tool_calls(response.tool_calls.clone(), text));
+            for call in &response.tool_calls {
+                let arguments = call.arguments.clone();
+                self.emit(StreamEvent::ToolCall {
+                    workflow_id: self.config.workflow_id.clone(),
+                    task_id: self.config.task_id.clone(),
+                    role_id: self.config.role_id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments: arguments.clone(),
+                    status: ToolCallStatus::Started,
+                });
+
+                let request = ToolRequest {
+                    tool_name: call.name.clone(),
+                    params: parse_tool_params(&arguments),
+                };
+                let t0 = Instant::now();
+                let result = self.tools.execute(request).await;
+                let duration_ms = t0.elapsed().as_millis() as u64;
+
+                let output = match result {
+                    Ok(resp) => {
+                        let trace = if resp.success {
+                            ToolCallTrace::success(&call.name).with_duration(duration_ms)
+                        } else {
+                            ToolCallTrace::failed(&call.name).with_duration(duration_ms)
+                        };
+                        let body = if resp.success {
+                            resp.output
+                        } else {
+                            format!("工具失败: {}", resp.error)
+                        };
+                        self.emit(StreamEvent::ToolCall {
+                            workflow_id: self.config.workflow_id.clone(),
+                            task_id: self.config.task_id.clone(),
+                            role_id: self.config.role_id.clone(),
+                            tool_name: call.name.clone(),
+                            arguments: arguments.clone(),
+                            status: if resp.success {
+                                ToolCallStatus::Succeeded {
+                                    result_summary: body.chars().take(160).collect(),
+                                }
+                            } else {
+                                ToolCallStatus::Failed {
+                                    error: resp.error.clone(),
+                                }
+                            },
+                        });
+                        turn = turn.with_tool_call(trace.clone());
+                        all_traces.push(trace);
+                        body
+                    }
+                    Err(err) => {
+                        let trace = ToolCallTrace::failed(&call.name).with_duration(duration_ms);
+                        let body = format!("工具执行异常: {err}");
+                        self.emit(StreamEvent::ToolCall {
+                            workflow_id: self.config.workflow_id.clone(),
+                            task_id: self.config.task_id.clone(),
+                            role_id: self.config.role_id.clone(),
+                            tool_name: call.name.clone(),
+                            arguments: arguments.clone(),
+                            status: ToolCallStatus::Failed {
+                                error: err.to_string(),
+                            },
+                        });
+                        turn = turn.with_tool_call(trace.clone());
+                        all_traces.push(trace);
+                        body
+                    }
+                };
+                let truncated: String = output.chars().take(self.config.max_tool_output_chars).collect();
+                messages.push(LlmMessage::tool_result(
+                    if call.id.is_empty() {
+                        format!("call_{}_{}", round, all_traces.len())
+                    } else {
+                        call.id.clone()
+                    },
+                    truncated,
+                ));
+            }
+            session.push_turn(turn);
+
+            if round == self.config.max_rounds {
+                final_content = "达到最大工具调用轮次上限，已停止执行。".to_string();
+                self.emit(StreamEvent::Error {
+                    workflow_id: self.config.workflow_id.clone(),
+                    task_id: Some(self.config.task_id.clone()),
+                    message: format!("达到最大工具调用轮次上限（{}）", self.config.max_rounds),
+                    retryable: false,
+                });
+            }
+        }
+
+        session.total_tokens = total_tokens;
+        if let Some(db_path) = &self.config.session_db {
+            if let Some(parent) = db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match SessionStore::open(db_path) {
+                Ok(store) => {
+                    if let Err(err) = store.save(&session) {
+                        tracing::warn!("AgentLoop 会话落盘失败: {err}");
+                    }
+                }
+                Err(err) => tracing::warn!("AgentLoop 会话库打开失败: {err}"),
+            }
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.emit(StreamEvent::Done {
+            workflow_id: self.config.workflow_id.clone(),
+            elapsed_ms,
+            tasks_completed: 1,
+            tasks_total: 1,
+            summary: final_content.clone(),
+        });
+
+        Ok(AgentLoopResult {
+            content: final_content,
+            rounds,
+            tool_calls: all_traces,
+            session,
+            total_tokens,
+            elapsed_ms,
+        })
+    }
+}
+
+/// 把模型输出的 JSON 参数对象转为 ToolRequest 的字符串参数表
+fn parse_tool_params(raw: &str) -> HashMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HashMap::new();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => map
+            .into_iter()
+            .map(|(k, v)| {
+                let s = match v {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                (k, s)
+            })
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_provider::FileToolProvider;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use timeflow_ai::{LlmResponse, ToolCall, ToolDefinition};
+
+    struct ScriptedEngine {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmEngine for ScriptedEngine {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        async fn chat(&self, _messages: Vec<LlmMessage>) -> timeflow_ai::Result<LlmResponse> {
+            unreachable!()
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: Vec<LlmMessage>,
+            _tools: Vec<ToolDefinition>,
+        ) -> timeflow_ai::Result<LlmResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(LlmResponse {
+                    content: String::new(),
+                    total_tokens: Some(10),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "file/read".to_string(),
+                        arguments: r#"{"path":"hello.txt"}"#.to_string(),
+                    }],
+                })
+            } else {
+                Ok(LlmResponse {
+                    content: "已读取文件内容".to_string(),
+                    total_tokens: Some(20),
+                    tool_calls: Vec::new(),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_executes_tool_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "AW L2 ready").unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FileToolProvider::new(dir.path())));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_clone = events.clone();
+        let emitter: EventEmitter = Arc::new(move |evt| {
+            events_clone.lock().unwrap().push(evt.event_type().to_string());
+        });
+
+        let config = AgentLoopConfig {
+            session_db: Some(dir.path().join("sessions/state.db")),
+            ..Default::default()
+        };
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), config).with_emitter(emitter);
+        let result = loop_.run("读取 hello.txt").await.unwrap();
+
+        assert_eq!(result.content, "已读取文件内容");
+        assert_eq!(result.rounds, 2);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].tool_name, "file/read");
+        assert!(result.tool_calls[0].is_success());
+        assert_eq!(result.total_tokens, 30);
+        assert_eq!(result.session.total_tool_calls(), 1);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["tool_call", "tool_call", "thinking", "done"]
+        );
+        let store = SessionStore::open(dir.path().join("sessions/state.db")).unwrap();
+        assert_eq!(store.session_count().unwrap(), 1);
+        assert_eq!(store.total_tool_calls().unwrap(), 1);
+    }
+}

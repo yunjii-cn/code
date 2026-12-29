@@ -8,8 +8,8 @@
 //   4. 调度控制台（step / 报告事件 / 重置）
 //   5. 调度动作日志
 //
-// MVP 阶段：使用内置示例 DAG，不实际调用 LLM。
-// 用户可手动模拟任务完成/失败/验证，观察 DAG 状态机流转。
+// DAG 调度为演示骨架；真实项目开发任务通过「内部执行后端」调用
+// ExecutorAdapter（Claude Code / OpenCode / Codex）执行。
 
 import { useEffect, useState, useCallback } from "react";
 import {
@@ -38,6 +38,8 @@ import {
   reportTaskVerifyFailed,
   reportTaskFailed,
   resetWorkflow,
+  executeProjectTask,
+  type ExecutorResult,
   type WorkflowOverview,
   type ScheduleActionInfo,
   type TaskInfo,
@@ -88,6 +90,11 @@ export default function TaskBoard() {
   // 最近一次调度动作
   const [lastActions, setLastActions] = useState<ScheduleActionInfo[]>([]);
 
+  // 内部执行后端（Claude Code / OpenCode / Codex）
+  const [executor, setExecutor] = useState<"claude" | "opencode" | "codex">("claude");
+  const [executing, setExecuting] = useState(false);
+  const [execResult, setExecResult] = useState<ExecutorResult | null>(null);
+
   const refresh = useCallback(async () => {
     try {
       setLoading(true);
@@ -125,6 +132,24 @@ export default function TaskBoard() {
       showMessage("error", String(err));
     } finally {
       setPlanning(false);
+    }
+  }
+
+  async function handleExecute() {
+    if (executing || !requirement.trim()) return;
+    try {
+      setExecuting(true);
+      setExecResult(null);
+      const result = await executeProjectTask(executor, requirement.trim());
+      setExecResult(result);
+      showMessage(
+        result.exit_code === 0 ? "success" : "error",
+        `${result.kind} 执行完成（${result.elapsed_ms}ms，exit=${result.exit_code ?? "timeout"}）`
+      );
+    } catch (err) {
+      showMessage("error", String(err));
+    } finally {
+      setExecuting(false);
     }
   }
 
@@ -322,10 +347,40 @@ export default function TaskBoard() {
                 <span>{planning ? t("task.planningWithProgress") : t("task.planning")}</span>
               </button>
             </div>
-            <p className="text-xs text-zinc-500">
-              MVP 阶段使用内置示例 DAG（task-1 后端实现 → task-2 测试用例），W10+
-              接入真实 LLM。
-            </p>
+            <div className="flex items-center gap-2 pt-1">
+              <span className="text-xs text-zinc-500">内部执行后端</span>
+              <select
+                value={executor}
+                onChange={(e) =>
+                  setExecutor(e.target.value as "claude" | "opencode" | "codex")
+                }
+                className="bg-zinc-800 text-xs rounded-lg px-2 py-1.5 border border-zinc-700 focus:border-brand-500 focus:outline-none"
+              >
+                <option value="claude">Claude Code</option>
+                <option value="opencode">OpenCode</option>
+                <option value="codex">Codex</option>
+              </select>
+              <button
+                onClick={handleExecute}
+                disabled={executing || !requirement.trim()}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 disabled:opacity-50 transition-colors text-xs"
+              >
+                {executing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                <span>执行当前需求</span>
+              </button>
+              <span className="text-xs text-zinc-600">
+                DAG 为演示骨架，真实执行走内部执行器适配层
+              </span>
+            </div>
+            {execResult && (
+              <pre className="max-h-48 overflow-auto rounded-lg bg-zinc-950 border border-zinc-800 p-3 text-xs text-zinc-300 whitespace-pre-wrap">
+                {execResult.output.slice(0, 6000)}
+              </pre>
+            )}
           </div>
         </section>
 

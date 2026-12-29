@@ -60,8 +60,15 @@ mod profile_manager;
 mod mcp_client;
 mod security;
 mod multi_entry;
+mod agent_loop;
+mod executor;
 
 pub use error::{TeamError, Result};
+pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, EventEmitter};
+pub use executor::{
+    ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,
+    ensure_within_root, find_executable,
+};
 pub use team_template::{
     TeamTemplate, TeamInfo, Role, RoleId,
     builtin_fullstack, builtin_backend, builtin_solo, builtin_templates,

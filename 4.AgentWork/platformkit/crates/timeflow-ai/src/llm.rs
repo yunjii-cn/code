@@ -11,14 +11,24 @@ use std::time::Duration;
 
 use crate::config::{AiConfig, LlmProvider, RoutingHint};
 use crate::error::{AiError, Result};
+use crate::tools::{LlmStreamEvent, ToolCall, ToolDefinition};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 /// LLM 消息（chat completion 格式）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmMessage {
-    /// 角色：system / user / assistant
+    /// 角色：system / user / assistant / tool
     pub role: String,
     /// 内容
+    #[serde(default)]
     pub content: String,
+    /// tool 角色消息对应的调用 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// assistant 消息携带的工具调用请求
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 impl LlmMessage {
@@ -27,6 +37,7 @@ impl LlmMessage {
         Self {
             role: "system".to_string(),
             content: content.into(),
+            ..Default::default()
         }
     }
 
@@ -35,17 +46,62 @@ impl LlmMessage {
         Self {
             role: "user".to_string(),
             content: content.into(),
+            ..Default::default()
         }
+    }
+
+    /// 创建 tool 回执消息
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_call_id: Some(call_id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// 创建 assistant 工具调用消息（OpenAI 标准结构）
+    pub fn assistant_tool_calls(calls: Vec<ToolCall>, content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: Some(calls),
+            ..Default::default()
+        }
+    }
+
+    /// 转为 OpenAI Chat Completions 消息 JSON
+    pub fn to_openai_value(&self) -> Value {
+        let mut value = json!({
+            "role": self.role,
+            "content": self.content,
+        });
+        if let Some(id) = &self.tool_call_id {
+            value["tool_call_id"] = json!(id);
+        }
+        if let Some(calls) = &self.tool_calls {
+            value["tool_calls"] = json!(calls.iter().map(|c| json!({
+                "id": c.id,
+                "type": "function",
+                "function": {
+                    "name": c.name,
+                    "arguments": c.arguments,
+                }
+            })).collect::<Vec<_>>());
+        }
+        value
     }
 }
 
 /// LLM 响应
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     /// 生成的文本
     pub content: String,
     /// 使用的 token 数（可选）
     pub total_tokens: Option<u32>,
+    /// 模型请求的工具调用（无工具调用时为空）
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// LLM 引擎 trait
@@ -63,6 +119,30 @@ pub trait LlmEngine: Send + Sync {
     ///
     /// 返回生成的文本
     async fn chat(&self, messages: Vec<LlmMessage>) -> Result<LlmResponse>;
+
+    /// 带工具定义的聊天补全；默认忽略工具，由支持 function-calling 的引擎覆写
+    async fn chat_with_tools(
+        &self,
+        messages: Vec<LlmMessage>,
+        _tools: Vec<ToolDefinition>,
+    ) -> Result<LlmResponse> {
+        self.chat(messages).await
+    }
+
+    /// 流式聊天补全（可带工具定义），增量文本通过 `tx` 推送
+    async fn chat_stream_with_tools(
+        &self,
+        messages: Vec<LlmMessage>,
+        tools: Vec<ToolDefinition>,
+        tx: mpsc::Sender<LlmStreamEvent>,
+    ) -> Result<LlmResponse> {
+        let resp = self.chat_with_tools(messages, tools).await?;
+        if !resp.content.is_empty() {
+            let _ = tx.send(LlmStreamEvent::Delta(resp.content.clone())).await;
+        }
+        let _ = tx.send(LlmStreamEvent::Done).await;
+        Ok(resp)
+    }
 
     /// 简单单轮对话（便捷方法）
     async fn complete(&self, system: &str, user: &str) -> Result<String> {
@@ -122,6 +202,73 @@ impl OpenAiEngine {
 
         Ok(Self { client, config })
     }
+
+    fn openai_url(&self) -> String {
+        format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'))
+    }
+
+    fn build_body(&self, messages: &[LlmMessage], tools: &[ToolDefinition], stream: bool) -> Value {
+        let mut body = json!({
+            "model": self.config.model,
+            "messages": messages.iter().map(|m| m.to_openai_value()).collect::<Vec<_>>(),
+            "max_tokens": self.config.max_tokens,
+            "temperature": self.config.temperature,
+            "stream": stream,
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools.iter().map(|t| t.to_openai_value()).collect::<Vec<_>>());
+        }
+        body
+    }
+
+    fn parse_response(value: &Value) -> Result<LlmResponse> {
+        let message = value
+            .pointer("/choices/0/message")
+            .ok_or_else(|| AiError::InvalidResponse(format!("无法解析响应: {}", value)))?;
+        let content = message
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tool_calls = message
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|tc| ToolCall {
+                        id: tc.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        name: tc.pointer("/function/name").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                        arguments: tc.pointer("/function/arguments").and_then(|s| s.as_str()).unwrap_or("{}").to_string(),
+                    })
+                    .filter(|tc| !tc.name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total_tokens = value
+            .get("usage")
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|t| t.as_u64())
+            .map(|t| t as u32);
+        Ok(LlmResponse {
+            content,
+            total_tokens,
+            tool_calls,
+        })
+    }
+
+    async fn send_plain(&self, body: Value) -> Result<LlmResponse> {
+        let resp = self.client.post(self.openai_url()).json(&body).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(AiError::InvalidResponse(format!(
+                "OpenAI API 返回 {}: {}",
+                status, text
+            )));
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        Self::parse_response(&value)
+    }
 }
 
 #[async_trait]
@@ -131,45 +278,124 @@ impl LlmEngine for OpenAiEngine {
     }
 
     async fn chat(&self, messages: Vec<LlmMessage>) -> Result<LlmResponse> {
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let body = self.build_body(&messages, &[], false);
+        self.send_plain(body).await
+    }
 
-        let body = serde_json::json!({
-            "model": self.config.model,
-            "messages": messages,
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
-        });
+    async fn chat_with_tools(
+        &self,
+        messages: Vec<LlmMessage>,
+        tools: Vec<ToolDefinition>,
+    ) -> Result<LlmResponse> {
+        let body = self.build_body(&messages, &tools, false);
+        self.send_plain(body).await
+    }
 
-        let resp = self.client.post(&url).json(&body).send().await?;
+    async fn chat_stream_with_tools(
+        &self,
+        messages: Vec<LlmMessage>,
+        tools: Vec<ToolDefinition>,
+        tx: mpsc::Sender<LlmStreamEvent>,
+    ) -> Result<LlmResponse> {
+        let body = self.build_body(&messages, &tools, true);
+        let mut resp = self.client.post(self.openai_url()).json(&body).send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
-
         if !status.is_success() {
+            let text = resp.text().await?;
             return Err(AiError::InvalidResponse(format!(
                 "OpenAI API 返回 {}: {}",
                 status, text
             )));
         }
 
-        let value: serde_json::Value = serde_json::from_str(&text)?;
-        let content = value
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| AiError::InvalidResponse(format!("无法解析响应: {}", text)))?
-            .to_string();
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.contains("event-stream"))
+            .unwrap_or(false);
+        if !is_sse {
+            let text = resp.text().await?;
+            let value: Value = serde_json::from_str(&text)?;
+            let result = Self::parse_response(&value)?;
+            if !result.content.is_empty() {
+                let _ = tx.send(LlmStreamEvent::Delta(result.content.clone())).await;
+            }
+            let _ = tx.send(LlmStreamEvent::Done).await;
+            return Ok(result);
+        }
 
-        let total_tokens = value
-            .get("usage")
-            .and_then(|u| u.get("total_tokens"))
-            .and_then(|t| t.as_u64())
-            .map(|t| t as u32);
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut total_tokens = None;
+        let mut done = false;
 
+        'outer: while let Some(chunk) = resp.chunk().await? {
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim_end_matches('\r').to_string();
+                buffer.drain(..pos + 1);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(tokens) = value
+                    .get("usage")
+                    .and_then(|u| u.get("total_tokens"))
+                    .and_then(|t| t.as_u64())
+                {
+                    total_tokens = Some(tokens as u32);
+                }
+                let Some(delta) = value.pointer("/choices/0/delta") else {
+                    continue;
+                };
+                if let Some(piece) = delta.get("content").and_then(|c| c.as_str()) {
+                    if !piece.is_empty() {
+                        content.push_str(piece);
+                        let _ = tx.send(LlmStreamEvent::Delta(piece.to_string())).await;
+                    }
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                    for call in calls {
+                        let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        while tool_calls.len() <= index {
+                            tool_calls.push(ToolCall::default());
+                        }
+                        if let Some(id) = call.get("id").and_then(|s| s.as_str()) {
+                            if !id.is_empty() {
+                                tool_calls[index].id = id.to_string();
+                            }
+                        }
+                        if let Some(name) = call.pointer("/function/name").and_then(|s| s.as_str()) {
+                            if !name.is_empty() {
+                                tool_calls[index].name.push_str(name);
+                            }
+                        }
+                        if let Some(args) = call.pointer("/function/arguments").and_then(|s| s.as_str()) {
+                            tool_calls[index].arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+            if done {
+                break 'outer;
+            }
+        }
+
+        tool_calls.retain(|tc| !tc.name.is_empty());
+        let _ = tx.send(LlmStreamEvent::Done).await;
         Ok(LlmResponse {
             content,
             total_tokens,
+            tool_calls,
         })
     }
 }
@@ -239,6 +465,7 @@ impl LlmEngine for OllamaEngine {
         Ok(LlmResponse {
             content,
             total_tokens,
+            tool_calls: Vec::new(),
         })
     }
 }
@@ -281,6 +508,7 @@ impl LlmEngine for MockEngine {
         Ok(LlmResponse {
             content: self.response.clone(),
             total_tokens: Some(42),
+            tool_calls: Vec::new(),
         })
     }
 }

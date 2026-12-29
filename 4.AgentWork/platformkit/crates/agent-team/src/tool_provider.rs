@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use serde_json::json;
+use timeflow_ai::ToolDefinition;
 
 /// 工具调用请求
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,6 +119,11 @@ pub trait ToolProvider: Send + Sync {
 
     /// 执行一次调用
     async fn execute(&self, request: ToolRequest) -> Result<ToolResponse>;
+
+    /// 暴露给模型的 OpenAI function-calling 定义（默认空，由具体 provider 覆写）
+    fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        Vec::new()
+    }
 }
 
 /// 回声提供者（测试/演示用，原样返回请求参数）
@@ -236,6 +243,29 @@ impl ToolProvider for FileToolProvider {
         ToolProviderKind::File
     }
 
+    fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        let path_param = json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "相对根目录的文件路径" }
+            },
+            "required": ["path"]
+        });
+        let write_param = json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "相对根目录的文件路径" },
+                "content": { "type": "string", "description": "写入的完整内容" }
+            },
+            "required": ["path", "content"]
+        });
+        vec![
+            ToolDefinition::new("file/read", "读取 root 目录下的文本文件", path_param.clone()),
+            ToolDefinition::new("file/write", "写入 root 目录下的文本文件（自动创建父目录）", write_param),
+            ToolDefinition::new("file/list", "列出 root 目录下指定路径的条目", path_param),
+        ]
+    }
+
     async fn execute(&self, request: ToolRequest) -> Result<ToolResponse> {
         let path = request.param("path");
         match request.tool_name.as_str() {
@@ -315,6 +345,17 @@ impl ToolRegistry {
         let mut v: Vec<String> = self.providers.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// 汇总所有 provider 的工具定义（供 AgentLoop 发给模型）
+    pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        let mut defs = Vec::new();
+        for name in self.names() {
+            if let Some(provider) = self.providers.get(&name) {
+                defs.extend(provider.tool_definitions());
+            }
+        }
+        defs
     }
 
     /// 注册数量
