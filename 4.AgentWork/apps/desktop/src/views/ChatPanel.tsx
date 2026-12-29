@@ -28,7 +28,7 @@ import {
   ClipboardList,
   Trash2,
 } from "lucide-react";
-import { streamAgentThinking,
+import { streamAgentThinking, cancelAgentStream,
   type StreamEvent,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -113,6 +113,8 @@ export default function ChatPanel() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const cancelRef = useRef(false);
+  /** 当前对话 run ID（用于中断后端对应 AgentLoop） */
+  const runIdRef = useRef<string>("");
   /** 多轮对话上下文（最近 N 条消息摘要，D4） */
   const contextRef = useRef<string[]>([]);
 
@@ -133,6 +135,8 @@ export default function ChatPanel() {
       unlistenRef.current = await listen<StreamEvent>(
         "agent_stream",
         (event) => {
+          // 已中断的 run 不再接收迟到事件，避免覆盖「已中断」状态
+          if (cancelRef.current) return;
           const evt = event.payload;
           const now = Date.now();
 
@@ -281,6 +285,7 @@ export default function ChatPanel() {
     setIsGenerating(true);
     setRoundCount((c) => c + 1);
     cancelRef.current = false;
+    runIdRef.current = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     // 更新上下文（D4 多轮对话）
     contextRef.current.push(`用户: ${trimmed}`);
@@ -301,7 +306,7 @@ export default function ChatPanel() {
         contextRef.current.length > 2
           ? `[对话上下文（最近${Math.min(contextRef.current.length, 6)}轮）]\n${contextRef.current.slice(-6).join("\n")}\n\n[当前需求]\n`
           : "";
-      await streamAgentThinking(contextPrefix + trimmed);
+      await streamAgentThinking(contextPrefix + trimmed, runIdRef.current);
     } catch (err) {
       setIsGenerating(false);
       setMessages((prev) => {
@@ -322,9 +327,10 @@ export default function ChatPanel() {
     }
   }, [input, isGenerating, navigate]);
 
-  /** 中断生成 */
+  /** 中断生成（同步中断后端 AgentLoop，而非仅改前端状态） */
   const handleStop = useCallback(() => {
     cancelRef.current = true;
+    void cancelAgentStream(runIdRef.current).catch(() => {});
     setIsGenerating(false);
     setMessages((prev) => {
       const last = prev[prev.length - 1];

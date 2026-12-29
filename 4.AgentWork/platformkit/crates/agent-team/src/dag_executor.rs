@@ -9,6 +9,8 @@
 // 设计：调度逻辑保持纯逻辑，执行器/验收器/事件汇通过闭包或 trait 注入，便于离线单测；
 // 生产入口 `execute_step` 直接绑定 `ExecutorAdapter::run` 与 `OrchestratorReviewer`。
 
+use crate::coder::Coder;
+use crate::context::AgentContext;
 use crate::dag::{Task, TaskDag};
 use crate::error::{Result, TeamError};
 use crate::executor::{ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult};
@@ -16,12 +18,14 @@ use crate::orchestrator::{Orchestrator, OrchestratorConfig, review_with_engine};
 use crate::scheduler::{DagScheduler, ScheduleEvent, ScheduleAction};
 use crate::stream::StreamEvent;
 use crate::team_template::Role;
+use crate::workspace_snapshot::WorkspaceSnapshot;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use timeflow_ai::LlmEngine;
 
 /// 进度事件汇（桌面端把真实 StreamEvent 转发到 `agent_stream`）
@@ -111,6 +115,10 @@ pub struct DagExecutionOptions {
     pub event_sink: Option<EventSink>,
     /// 自动验收器（None 表示执行成功即 Merged）
     pub reviewer: Option<Arc<dyn DagReviewer>>,
+    /// 结构化代码产出执行器（Some 时优先用 Coder 生成 CodeArtifact 并 write_artifact 落盘）
+    pub artifact_coder: Option<Arc<Coder>>,
+    /// 是否采集工作目录文件快照作为验收证据
+    pub capture_snapshot: bool,
 }
 
 impl std::fmt::Debug for DagExecutionOptions {
@@ -125,6 +133,8 @@ impl std::fmt::Debug for DagExecutionOptions {
             .field("extra_env_keys", &self.extra_env.keys().collect::<Vec<_>>())
             .field("has_event_sink", &self.event_sink.is_some())
             .field("has_reviewer", &self.reviewer.is_some())
+            .field("has_artifact_coder", &self.artifact_coder.is_some())
+            .field("capture_snapshot", &self.capture_snapshot)
             .finish()
     }
 }
@@ -150,6 +160,9 @@ pub struct TaskExecutionRecord {
     pub transition: String,
     /// 执行输出或错误摘要
     pub output: String,
+    /// 本任务期间工作目录内发生变动的文件（快照 diff）
+    #[serde(default)]
+    pub files_changed: Vec<String>,
 }
 
 /// 使用 AW 已配置的 LlmEngine，由 Orchestrator 将需求拆分为真实 DAG
@@ -253,148 +266,214 @@ fn mark_failed(
     .to_string()
 }
 
-/// 把执行结果、自动验收与真实进度回写调度状态机并生成回执
+/// 单次任务执行尝试：优先走 Coder 结构化 CodeArtifact 落盘，否则走 CLI 执行后端
+async fn run_task_attempt<F, Fut>(
+    dag: &TaskDag,
+    options: &DagExecutionOptions,
+    task: &Task,
+    errors: &[String],
+    runner: &mut F,
+) -> Result<ExecutorResult>
+where
+    F: FnMut(ExecutorRequest) -> Fut,
+    Fut: Future<Output = Result<ExecutorResult>>,
+{
+    if let Some(coder) = &options.artifact_coder {
+        let started = Instant::now();
+        let context = AgentContext::default();
+        let artifact = if errors.is_empty() {
+            coder.execute(task, &context).await?
+        } else {
+            coder.retry_with_errors(task, &context, errors).await?
+        };
+        let paths = coder.write_artifact(&artifact, &options.cwd)?;
+        let mut output = format!("Coder 产出：{}\n", artifact.summary);
+        if !paths.is_empty() {
+            output.push_str("落盘文件：\n");
+            for path in &paths {
+                output.push_str(&format!("- {}\n", path.display()));
+            }
+        }
+        return Ok(ExecutorResult {
+            kind: "coder".to_string(),
+            output,
+            exit_code: Some(0),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            command: "Coder::write_artifact".to_string(),
+        });
+    }
+    runner(build_request(dag, task, options, errors)).await
+}
+
+/// 把执行结果、工作目录文件快照、自动验收与真实进度回写调度状态机并生成回执
 async fn apply_result<F, Fut>(
     scheduler: &mut DagScheduler,
     options: &DagExecutionOptions,
     task: &Task,
     branch: &str,
     assignee: &str,
+    initial_errors: &[String],
     runner: &mut F,
-    result: Result<ExecutorResult>,
 ) -> TaskExecutionRecord
 where
     F: FnMut(ExecutorRequest) -> Fut,
     Fut: Future<Output = Result<ExecutorResult>>,
 {
     let wf_id = scheduler.dag.workflow_id.clone();
+    let backend_label = if options.artifact_coder.is_some() {
+        "coder".to_string()
+    } else {
+        options.kind.label().to_string()
+    };
     emit_progress(options, &wf_id, task, "Running", 30);
 
-    let mut current = result;
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = initial_errors.to_vec();
     let mut attempt = 0usize;
 
     loop {
-        match current {
-            Ok(res) if res.exit_code == Some(0) => {
-                emit_progress(options, &wf_id, task, "Verifying", 80);
-                let _ = scheduler.handle_event(ScheduleEvent::TaskCompleted {
-                    task_id: task.id.clone(),
-                    branch: branch.to_string(),
-                });
+        let before = if options.capture_snapshot {
+            Some(WorkspaceSnapshot::capture(&options.cwd))
+        } else {
+            None
+        };
+        let current = run_task_attempt(&scheduler.dag, options, task, &errors, runner).await;
 
-                if let Some(reviewer) = &options.reviewer {
-                    match reviewer.review(task, &res.output).await {
-                        Ok((true, _)) => {
-                            let _ = scheduler.handle_event(ScheduleEvent::TaskMerged {
-                                task_id: task.id.clone(),
-                                snapshot_id: format!("exec-{}", task.id),
-                            });
-                            emit_progress(options, &wf_id, task, "Merged", 100);
-                            return TaskExecutionRecord {
-                                task_id: task.id.clone(),
-                                title: task.title.clone(),
-                                assignee: assignee.to_string(),
-                                kind: options.kind.label().to_string(),
-                                success: true,
-                                exit_code: Some(0),
-                                elapsed_ms: res.elapsed_ms,
-                                transition: "Merged".to_string(),
-                                output: res.output,
-                            };
-                        }
-                        Ok((false, feedback)) => {
-                            let feedback = if feedback.is_empty() {
-                                "自动验收未通过".to_string()
-                            } else {
-                                feedback
-                            };
-                            let actions = scheduler
-                                .handle_event(ScheduleEvent::TaskVerifyFailed {
+        match current {
+            Ok(mut res) => {
+                let diff = before
+                    .map(|b| b.diff(&WorkspaceSnapshot::capture(&options.cwd), &options.cwd));
+                let files_changed = diff.as_ref().map(|d| d.paths()).unwrap_or_default();
+                if !files_changed.is_empty() {
+                    res.output
+                        .push_str(&format!("\n\n[文件快照] {}", files_changed.join(", ")));
+                }
+                let evidence = match &diff {
+                    Some(d) => format!("{}\n\n{}", res.output, d.render_evidence()),
+                    None => res.output.clone(),
+                };
+
+                if res.exit_code == Some(0) {
+                    emit_progress(options, &wf_id, task, "Verifying", 80);
+                    let _ = scheduler.handle_event(ScheduleEvent::TaskCompleted {
+                        task_id: task.id.clone(),
+                        branch: branch.to_string(),
+                    });
+
+                    if let Some(reviewer) = &options.reviewer {
+                        match reviewer.review(task, &evidence).await {
+                            Ok((true, _)) => {
+                                let _ = scheduler.handle_event(ScheduleEvent::TaskMerged {
                                     task_id: task.id.clone(),
-                                    errors: vec![feedback.clone()],
-                                })
-                                .unwrap_or_default();
-                            let can_retry = attempt < 1
-                                && actions.iter().any(|a| matches!(a, ScheduleAction::RetryTask { .. }));
-                            if can_retry {
-                                attempt += 1;
-                                errors.push(feedback.clone());
-                                if let Err(e) = scheduler.retry_task(&task.id, assignee, branch) {
-                                    let transition = mark_failed(scheduler, &task.id, &e.to_string());
-                                    emit_progress(options, &wf_id, task, &transition, 100);
-                                    return TaskExecutionRecord {
-                                        task_id: task.id.clone(),
-                                        title: task.title.clone(),
-                                        assignee: assignee.to_string(),
-                                        kind: options.kind.label().to_string(),
-                                        success: false,
-                                        exit_code: Some(0),
-                                        elapsed_ms: res.elapsed_ms,
-                                        transition,
-                                        output: e.to_string(),
-                                    };
-                                }
-                                emit_progress(options, &wf_id, task, "Running", 45);
-                                let req = build_request(&scheduler.dag, task, options, &errors);
-                                current = runner(req).await;
-                                continue;
+                                    snapshot_id: format!("exec-{}", task.id),
+                                });
+                                emit_progress(options, &wf_id, task, "Merged", 100);
+                                return TaskExecutionRecord {
+                                    task_id: task.id.clone(),
+                                    title: task.title.clone(),
+                                    assignee: assignee.to_string(),
+                                    kind: backend_label,
+                                    success: true,
+                                    exit_code: Some(0),
+                                    elapsed_ms: res.elapsed_ms,
+                                    transition: "Merged".to_string(),
+                                    output: res.output,
+                                    files_changed,
+                                };
                             }
-                            let transition = if actions.iter().any(|a| matches!(a, ScheduleAction::RejectTask { .. })) {
-                                "Rejected"
-                            } else {
-                                "VerifyFailed"
-                            };
-                            emit_progress(options, &wf_id, task, transition, 100);
-                            return TaskExecutionRecord {
-                                task_id: task.id.clone(),
-                                title: task.title.clone(),
-                                assignee: assignee.to_string(),
-                                kind: options.kind.label().to_string(),
-                                success: false,
-                                exit_code: Some(0),
-                                elapsed_ms: res.elapsed_ms,
-                                transition: transition.to_string(),
-                                output: format!("自动验收失败：{feedback}\n\n执行输出：\n{}", res.output),
-                            };
-                        }
-                        Err(e) => {
-                            let msg = format!("自动验收调用失败：{e}");
-                            let transition = mark_failed(scheduler, &task.id, &msg);
-                            emit_progress(options, &wf_id, task, &transition, 100);
-                            return TaskExecutionRecord {
-                                task_id: task.id.clone(),
-                                title: task.title.clone(),
-                                assignee: assignee.to_string(),
-                                kind: options.kind.label().to_string(),
-                                success: false,
-                                exit_code: Some(0),
-                                elapsed_ms: res.elapsed_ms,
-                                transition,
-                                output: msg,
-                            };
+                            Ok((false, feedback)) => {
+                                let feedback = if feedback.is_empty() {
+                                    "自动验收未通过".to_string()
+                                } else {
+                                    feedback
+                                };
+                                let actions = scheduler
+                                    .handle_event(ScheduleEvent::TaskVerifyFailed {
+                                        task_id: task.id.clone(),
+                                        errors: vec![feedback.clone()],
+                                    })
+                                    .unwrap_or_default();
+                                let can_retry = attempt < 1
+                                    && actions.iter().any(|a| matches!(a, ScheduleAction::RetryTask { .. }));
+                                if can_retry {
+                                    attempt += 1;
+                                    errors.push(feedback.clone());
+                                    if let Err(e) = scheduler.retry_task(&task.id, assignee, branch) {
+                                        let transition = mark_failed(scheduler, &task.id, &e.to_string());
+                                        emit_progress(options, &wf_id, task, &transition, 100);
+                                        return TaskExecutionRecord {
+                                            task_id: task.id.clone(),
+                                            title: task.title.clone(),
+                                            assignee: assignee.to_string(),
+                                            kind: backend_label,
+                                            success: false,
+                                            exit_code: Some(0),
+                                            elapsed_ms: res.elapsed_ms,
+                                            transition,
+                                            output: e.to_string(),
+                                            files_changed,
+                                        };
+                                    }
+                                    emit_progress(options, &wf_id, task, "Running", 45);
+                                    continue;
+                                }
+                                let transition = if actions.iter().any(|a| matches!(a, ScheduleAction::RejectTask { .. })) {
+                                    "Rejected"
+                                } else {
+                                    "VerifyFailed"
+                                };
+                                emit_progress(options, &wf_id, task, transition, 100);
+                                return TaskExecutionRecord {
+                                    task_id: task.id.clone(),
+                                    title: task.title.clone(),
+                                    assignee: assignee.to_string(),
+                                    kind: backend_label,
+                                    success: false,
+                                    exit_code: Some(0),
+                                    elapsed_ms: res.elapsed_ms,
+                                    transition: transition.to_string(),
+                                    output: format!("自动验收失败：{feedback}\n\n执行输出：\n{}", evidence),
+                                    files_changed,
+                                };
+                            }
+                            Err(e) => {
+                                let msg = format!("自动验收调用失败：{e}");
+                                let transition = mark_failed(scheduler, &task.id, &msg);
+                                emit_progress(options, &wf_id, task, &transition, 100);
+                                return TaskExecutionRecord {
+                                    task_id: task.id.clone(),
+                                    title: task.title.clone(),
+                                    assignee: assignee.to_string(),
+                                    kind: backend_label,
+                                    success: false,
+                                    exit_code: Some(0),
+                                    elapsed_ms: res.elapsed_ms,
+                                    transition,
+                                    output: msg,
+                                    files_changed,
+                                };
+                            }
                         }
                     }
+
+                    let _ = scheduler.handle_event(ScheduleEvent::TaskMerged {
+                        task_id: task.id.clone(),
+                        snapshot_id: format!("exec-{}", task.id),
+                    });
+                    emit_progress(options, &wf_id, task, "Merged", 100);
+                    return TaskExecutionRecord {
+                        task_id: task.id.clone(),
+                        title: task.title.clone(),
+                        assignee: assignee.to_string(),
+                        kind: backend_label,
+                        success: true,
+                        exit_code: Some(0),
+                        elapsed_ms: res.elapsed_ms,
+                        transition: "Merged".to_string(),
+                        output: res.output,
+                        files_changed,
+                    };
                 }
 
-                let _ = scheduler.handle_event(ScheduleEvent::TaskMerged {
-                    task_id: task.id.clone(),
-                    snapshot_id: format!("exec-{}", task.id),
-                });
-                emit_progress(options, &wf_id, task, "Merged", 100);
-                return TaskExecutionRecord {
-                    task_id: task.id.clone(),
-                    title: task.title.clone(),
-                    assignee: assignee.to_string(),
-                    kind: options.kind.label().to_string(),
-                    success: true,
-                    exit_code: Some(0),
-                    elapsed_ms: res.elapsed_ms,
-                    transition: "Merged".to_string(),
-                    output: res.output,
-                };
-            }
-            Ok(res) => {
                 let err = format!("执行器退出码 {:?}", res.exit_code);
                 let transition = mark_failed(scheduler, &task.id, &err);
                 emit_progress(options, &wf_id, task, &transition, 100);
@@ -402,12 +481,13 @@ where
                     task_id: task.id.clone(),
                     title: task.title.clone(),
                     assignee: assignee.to_string(),
-                    kind: options.kind.label().to_string(),
+                    kind: backend_label,
                     success: false,
                     exit_code: res.exit_code,
                     elapsed_ms: res.elapsed_ms,
                     transition,
                     output: res.output,
+                    files_changed,
                 };
             }
             Err(err) => {
@@ -418,12 +498,13 @@ where
                     task_id: task.id.clone(),
                     title: task.title.clone(),
                     assignee: assignee.to_string(),
-                    kind: options.kind.label().to_string(),
+                    kind: backend_label,
                     success: false,
                     exit_code: None,
                     elapsed_ms: 0,
                     transition,
                     output: msg,
+                    files_changed: vec![],
                 };
             }
         }
@@ -434,21 +515,20 @@ where
 pub async fn execute_step_with<F, Fut>(
     scheduler: &mut DagScheduler,
     options: &DagExecutionOptions,
-    mut runner: F,
+    runner: F,
 ) -> Result<Vec<TaskExecutionRecord>>
 where
     F: FnMut(ExecutorRequest) -> Fut,
     Fut: Future<Output = Result<ExecutorResult>>,
 {
+    let mut runner = runner;
     let actions = scheduler.step()?;
     let mut records = Vec::new();
     for action in actions {
         match action {
             ScheduleAction::AssignTask { task, branch, assignee } => {
-                let req = build_request(&scheduler.dag, &task, options, &[]);
-                let res = runner(req).await;
                 records.push(
-                    apply_result(scheduler, options, &task, &branch, &assignee, &mut runner, res).await,
+                    apply_result(scheduler, options, &task, &branch, &assignee, &[], &mut runner).await,
                 );
             }
             ScheduleAction::RetryTask { task_id, branch, errors } => {
@@ -458,10 +538,8 @@ where
                     .cloned()
                     .ok_or_else(|| TeamError::Config(format!("重试任务 '{task_id}' 不存在")))?;
                 let assignee = task.assignee.clone();
-                let req = build_request(&scheduler.dag, &task, options, &errors);
-                let res = runner(req).await;
                 records.push(
-                    apply_result(scheduler, options, &task, &branch, &assignee, &mut runner, res).await,
+                    apply_result(scheduler, options, &task, &branch, &assignee, &errors, &mut runner).await,
                 );
             }
             ScheduleAction::RejectTask { task_id, reason } => {
@@ -476,6 +554,7 @@ where
                     elapsed_ms: 0,
                     transition: "Rejected".to_string(),
                     output: reason,
+                    files_changed: vec![],
                 });
             }
         }
@@ -522,16 +601,29 @@ mod tests {
             extra_env: HashMap::new(),
             event_sink: None,
             reviewer: None,
+            artifact_coder: None,
+            capture_snapshot: false,
         }
     }
 
     struct MockReviewer {
         passes: Mutex<Vec<bool>>,
+        evidences: Mutex<Vec<String>>,
+    }
+
+    impl MockReviewer {
+        fn new(passes: Vec<bool>) -> Self {
+            Self {
+                passes: Mutex::new(passes),
+                evidences: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     #[async_trait]
     impl DagReviewer for MockReviewer {
-        async fn review(&self, _task: &Task, _artifact: &str) -> Result<(bool, String)> {
+        async fn review(&self, _task: &Task, artifact: &str) -> Result<(bool, String)> {
+            self.evidences.lock().unwrap().push(artifact.to_string());
             let pass = self.passes.lock().unwrap().remove(0);
             Ok((pass, "验收反馈".to_string()))
         }
@@ -617,9 +709,7 @@ mod tests {
     async fn test_reviewer_pass_and_retry_then_pass() {
         let mut scheduler = DagScheduler::new(sample_dag()).unwrap();
         let mut opts = options();
-        opts.reviewer = Some(Arc::new(MockReviewer {
-            passes: Mutex::new(vec![false, true]),
-        }));
+        opts.reviewer = Some(Arc::new(MockReviewer::new(vec![false, true])));
         let calls = Arc::new(Mutex::new(0usize));
         let c = calls.clone();
         let records = execute_step_with(&mut scheduler, &opts, |req| {
@@ -648,9 +738,7 @@ mod tests {
     async fn test_reviewer_failure_marks_verify_failed() {
         let mut scheduler = DagScheduler::new(sample_dag()).unwrap();
         let mut opts = options();
-        opts.reviewer = Some(Arc::new(MockReviewer {
-            passes: Mutex::new(vec![false, false]),
-        }));
+        opts.reviewer = Some(Arc::new(MockReviewer::new(vec![false, false])));
         let records = execute_step_with(&mut scheduler, &opts, |_req| async move {
             Ok(ExecutorResult {
                 kind: "claude".to_string(),
@@ -665,5 +753,96 @@ mod tests {
         assert!(!records[0].success);
         assert_eq!(records[0].transition, "VerifyFailed");
         assert!(records[0].output.contains("自动验收失败"));
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_evidence_passed_to_reviewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = DagScheduler::new(sample_dag()).unwrap();
+        let mut opts = options();
+        opts.cwd = dir.path().to_path_buf();
+        opts.capture_snapshot = true;
+        let reviewer = Arc::new(MockReviewer::new(vec![true]));
+        opts.reviewer = Some(reviewer.clone());
+
+        let cwd = opts.cwd.clone();
+        let records = execute_step_with(&mut scheduler, &opts, move |_req| {
+            let cwd = cwd.clone();
+            async move {
+                std::fs::write(cwd.join("hello.txt"), "ok").unwrap();
+                Ok(ExecutorResult {
+                    kind: "claude".to_string(),
+                    output: "created hello.txt".to_string(),
+                    exit_code: Some(0),
+                    elapsed_ms: 100,
+                    command: "claude -p".to_string(),
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(records[0].success);
+        assert_eq!(records[0].files_changed, vec!["hello.txt".to_string()]);
+        assert!(records[0].output.contains("[文件快照] hello.txt"));
+        let evidence = &reviewer.evidences.lock().unwrap()[0];
+        assert!(evidence.contains("A hello.txt"));
+        assert!(evidence.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn test_coder_artifact_execution_writes_files_and_supplies_snapshot() {
+        use crate::team_template::Role;
+        use timeflow_ai::MockEngine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = DagScheduler::new(sample_dag()).unwrap();
+        let mut opts = options();
+        opts.cwd = dir.path().to_path_buf();
+        opts.capture_snapshot = true;
+        let response = r#"{
+            "files": [{"path": "src/hello.txt", "content": "ok", "action": "create"}],
+            "summary": "创建了 hello.txt",
+            "commit_message": "feat: create hello"
+        }"#;
+        let role = Role {
+            id: "coder".to_string(),
+            name: "代码工程师".to_string(),
+            description: "测试".to_string(),
+            model: "mock".to_string(),
+            model_fallback: vec![],
+            skills: vec![],
+            knowledge: vec![],
+            permissions: vec!["write_code".to_string()],
+            system_prompt: None,
+        };
+        opts.artifact_coder = Some(Arc::new(Coder::new(
+            role,
+            Box::new(MockEngine::new(response)),
+            "mock",
+        )));
+        let reviewer = Arc::new(MockReviewer::new(vec![true]));
+        opts.reviewer = Some(reviewer.clone());
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let c = calls.clone();
+        let records = execute_step_with(&mut scheduler, &opts, move |_req| {
+            let c = c.clone();
+            async move {
+                *c.lock().unwrap() += 1;
+                unreachable!("artifact_coder 存在时不应调用 CLI 执行器")
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(dir.path().join("src/hello.txt")).unwrap(), "ok");
+        assert!(records[0].success);
+        assert_eq!(records[0].kind, "coder");
+        assert_eq!(records[0].files_changed, vec!["src/hello.txt".to_string()]);
+        let evidence = &reviewer.evidences.lock().unwrap()[0];
+        assert!(evidence.contains("A src/hello.txt"));
+        assert!(evidence.contains("ok"));
     }
 }

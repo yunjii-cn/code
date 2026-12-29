@@ -7,7 +7,7 @@
 // 验证：模型通过 function-calling 调用 file/read 读取 demo.txt，在最终答复里给出验证码，
 //       并把 thinking / tool_call / done 事件推送出来、会话落到 .aw/sessions/state.db。
 
-use agent_team::{AgentLoop, AgentLoopConfig, EventEmitter, FileToolProvider, ToolRegistry};
+use agent_team::{AgentLoop, AgentLoopConfig, CancelToken, EventEmitter, FileToolProvider, ToolRegistry};
 use std::sync::Arc;
 use std::time::Duration;
 use timeflow_ai::{AiConfig, LlmProvider, create_engine};
@@ -48,14 +48,27 @@ async fn main() -> anyhow::Result<()> {
     let emitter: EventEmitter = Arc::new(|evt| {
         println!("[event] {}", evt.event_type());
     });
-    let loop_ = AgentLoop::new(engine.as_ref(), Arc::new(registry), config).with_emitter(emitter);
+    let token = CancelToken::new();
+    if let Ok(ms) = std::env::var("CANCEL_AFTER_MS").map(|v| v.parse::<u64>().unwrap_or(0)) {
+        if ms > 0 {
+            let t = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                println!("[cancel] triggered after {ms}ms");
+                t.cancel();
+            });
+        }
+    }
+    let loop_ = AgentLoop::new(engine.as_ref(), Arc::new(registry), config)
+        .with_emitter(emitter)
+        .with_cancel(token);
 
     let result = loop_
         .run("请用 file/read 工具读取 demo.txt，然后在答复中逐字写出里面的验证码。")
         .await?;
 
-    println!("rounds={} tool_calls={} tokens={} elapsed_ms={}",
-        result.rounds, result.tool_calls.len(), result.total_tokens, result.elapsed_ms);
+    println!("rounds={} tool_calls={} tokens={} elapsed_ms={} cancelled={}",
+        result.rounds, result.tool_calls.len(), result.total_tokens, result.elapsed_ms, result.cancelled);
     for trace in &result.tool_calls {
         println!("tool: {} status={} duration_ms={}", trace.tool_name, trace.status, trace.duration_ms);
     }

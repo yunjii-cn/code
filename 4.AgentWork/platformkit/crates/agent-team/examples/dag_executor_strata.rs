@@ -92,6 +92,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             None
         },
+        artifact_coder: None,
+        capture_snapshot: true,
     };
 
     let mut step = 0;
@@ -108,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
                 rec.task_id, rec.transition, rec.success, rec.exit_code, rec.elapsed_ms
             );
             println!("  out: {}", rec.output.chars().take(300).collect::<String>());
+            println!("  files_changed: {:?}", rec.files_changed);
         }
     }
 

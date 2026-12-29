@@ -63,14 +63,19 @@ mod multi_entry;
 mod agent_loop;
 mod executor;
 mod dag_executor;
+mod workspace_snapshot;
 
 pub use error::{TeamError, Result};
-pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, EventEmitter};
+pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, EventEmitter};
 pub use dag_executor::{
     DagExecutionOptions, DagReviewer, EventSink, OrchestratorReviewer, TaskExecutionRecord,
     build_request as build_dag_task_request, build_task_prompt,
     execute_step as execute_dag_step, execute_step_with as execute_dag_step_with,
     plan_dag,
+};
+pub use workspace_snapshot::{
+    FileDiff, FileDiffStatus, FileFingerprint, WorkspaceDiff, WorkspaceSnapshot,
+    MAX_DIFF_EVIDENCE_CHARS, MAX_SNAPSHOT_FILES,
 };
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,

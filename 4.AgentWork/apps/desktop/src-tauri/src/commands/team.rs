@@ -81,6 +81,8 @@ pub struct TeamState {
     pub skill_registry: Mutex<agent_team::SkillRegistry>,
     /// 多入口注册表（M6.4 W16）
     pub multi_entry: Mutex<MultiEntryRegistry>,
+    /// 进行中的 AgentLoop 中断令牌（key = 前端会话/run ID）
+    pub agent_cancels: Mutex<std::collections::HashMap<String, agent_team::CancelToken>>,
 }
 
 impl Default for TeamState {
@@ -92,6 +94,7 @@ impl Default for TeamState {
             memory_store: Mutex::new(agent_team::MemoryStore::new()),
             skill_registry: Mutex::new(agent_team::SkillRegistry::default()),
             multi_entry: Mutex::new(MultiEntryRegistry::new()),
+            agent_cancels: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -1509,6 +1512,7 @@ fn prepare_agent_context(
 #[tauri::command]
 pub async fn stream_agent_thinking(
     requirement: String,
+    session_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<String> {
@@ -1516,9 +1520,36 @@ pub async fn stream_agent_thinking(
     let emitter: agent_team::EventEmitter = std::sync::Arc::new(move |evt| {
         let _ = app_handle.emit("agent_stream", &evt);
     });
-    let loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config).with_emitter(emitter);
-    let result = loop_.run(&requirement).await.map_err(|e| crate::AppError::Other(e.to_string()))?;
+    let key = session_id.unwrap_or_else(|| "default".to_string());
+    let token = agent_team::CancelToken::new();
+    state.team.agent_cancels.lock().unwrap().insert(key.clone(), token.clone());
+    let loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config)
+        .with_emitter(emitter)
+        .with_cancel(token);
+    let result = loop_.run(&requirement).await;
+    state.team.agent_cancels.lock().unwrap().remove(&key);
+    let result = result.map_err(|e| crate::AppError::Other(e.to_string()))?;
     Ok(result.content)
+}
+
+/// 中断指定会话的后端 AgentLoop（ChatPanel「停止」按钮）
+///
+/// 通过 `CancelToken` 通知循环放弃正在进行的模型请求与工具执行，
+/// 前端随后收到 `Done { summary: "[已中断]" }` 事件收尾。
+#[tauri::command]
+pub async fn cancel_agent_stream(
+    session_id: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<String> {
+    let key = session_id.unwrap_or_else(|| "default".to_string());
+    let token = state.team.agent_cancels.lock().unwrap().get(&key).cloned();
+    match token {
+        Some(token) => {
+            token.cancel();
+            Ok("已请求中断当前对话".to_string())
+        }
+        None => Ok("当前没有进行中的对话".to_string()),
+    }
 }
 
 /// 非流式调用真实 AgentLoop（供测试与脚本化调用）
@@ -1641,6 +1672,8 @@ fn build_dag_options(
         extra_env,
         event_sink: None,
         reviewer: None,
+        artifact_coder: None,
+        capture_snapshot: true,
     })
 }
 

@@ -7,7 +7,7 @@
 | 层 | 模块 | 状态 |
 |---|---|---|
 | L4 门面 | `ChatPanel.tsx`、`TaskBoard.tsx` | 真实事件与结果（含 DAG 执行回执） |
-| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发（`dag_executor.rs`）；`Coder` 落盘仍待后续 |
+| L3 编排 | `Orchestrator` / `DagScheduler` / `Coder` | P2 已接通真实规划 + 就绪任务分发；P4 已接入 `Coder::write_artifact` 与文件快照验收 |
 | **L2 自主执行层** | `agent-team/src/agent_loop.rs`（新增） | **补齐**：Agent Loop + tools 调度 + 流式事件 + 会话落盘 |
 | **L1 协议与工具** | `timeflow-ai/src/tools.rs`、`llm.rs`、`tool_provider.rs`（扩展） | **补齐**：OpenAI function-calling、SSE 流式解析、工具 schema 暴露 |
 | **L1 内部执行后端** | `agent-team/src/executor.rs`（新增） | **补齐**：Claude Code / OpenCode / Codex 适配器 |
@@ -63,8 +63,31 @@
 
 实测：`AUTO_REVIEW=1 cargo run -p agent-team --example dag_executor_strata` → Qwen4 规划出 2 个任务（45607 ms），Claude Code 内部后端逐轮执行（18435 ms + 19889 ms），进度事件 `Running→Verifying→Merged` 逐任务真实发射，自动验收均 PASS，总 88619 ms，`progress=(2,2)`，`hello.txt="ok"` 与 `check.py` 正确。`cargo test -p agent-team` 774+11+10 全过，`timeflow-ai` 78 全过，`npm run build` 与关键 crate check 通过。
 
-## 7. 尚未完成（后续迭代）
+## 7. P4：真实中断 + 文件快照验收与 Coder 落盘（2026-12-29 续）
 
-- `ChatPanel` 的停止按钮只改前端状态，未中断后端 AgentLoop。
-- 常驻 ACP 会话与审批 / diff 回放；`Coder::write_artifact` 尚未接入 DAG 执行链（当前文件改动由 CLI 后端直接落盘）。
-- 验收器当前判断依据是执行器输出文本而非工作目录文件快照；后续可补文件 diff 作为验收证据。
+### P4a ChatPanel 停止 → 中断后端 AgentLoop
+
+- `agent_loop.rs` 新增 `CancelToken`（`tokio::sync::watch`，内部保留 receiver 保证 `cancel()` 生效）；`AgentLoop::with_cancel`。
+- `run()` 在**模型流式请求**与**工具执行**两处用 `select!` 竞速 `CancelToken`：中断即丢弃正在进行的 future 并 `abort` 收集任务，收尾仍落盘会话并发送 `Done { summary: "[已中断]" }`；结果新增 `cancelled: bool`。
+- 桌面端 `TeamState.agent_cancels` 按 run ID 管理令牌，`stream_agent_thinking(requirement, session_id)` 绑定令牌，`cancel_agent_stream(session_id)` 触发中断；`ChatPanel` 停止按钮调用它并忽略迟到事件，`tauri.ts` 同步暴露。
+
+实测：`CANCEL_AFTER_MS=300 cargo run -p agent-team --example agent_loop_strata` → **1359 ms 真实中断**，`cancelled=true`、`content=[已中断]`、`rounds=1`、`tool_calls=0`；非中断回归 2 轮 / 943 tokens / 5284 ms，正确读出验证码 `AW-L2-7749`。
+
+### P4b 文件快照验收 + `Coder::write_artifact` 接入 DAG
+
+- 新增 `workspace_snapshot.rs`：`WorkspaceSnapshot::capture(root)` 采集相对路径指纹；`diff(after, root)` 产出 Added / Modified / Deleted 与变动文件内容；`render_evidence()` 渲染为文本证据。忽略 `.git` / `target` / `node_modules` / `.aw` / `__pycache__` / `.venv` / `dist`，上限 500 文件、单文件 2 MB、证据 12000 字。
+- `DagExecutionOptions` 新增 `artifact_coder: Option<Arc<Coder>>` 与 `capture_snapshot: bool`；`run_task_attempt` 在 `artifact_coder` 存在时走 `Coder::execute`（失败重试则 `retry_with_errors`）→ `Coder::write_artifact` 落盘，不再调用 CLI 执行器。
+- `apply_result` 每次尝试前后采集快照，把「执行输出 + 工作目录文件快照 diff」交给 `DagReviewer::review`，`TaskExecutionRecord.files_changed` 回写变动文件；`TaskBoard.tsx` 执行回执展示文件快照标签。
+
+实测：
+| 用例 | 命令 | 结果 |
+|---|---|---|
+| Coder 产物 + 快照验收 | `cargo run -p agent-team --example coder_snapshot_strata` | Qwen4 Coder 生成 `CodeArtifact` → 落盘 `hello.txt="ok"` → `files_changed=["hello.txt"]` → 快照证据驱动自动验收 **PASS**，总 **9838 ms** |
+| CLI 后端 + 快照验收 | `AUTO_REVIEW=1 cargo run -p agent-team --example dag_executor_strata` | Claude Code 后端执行，`files_changed=["check.py","hello.txt"]`，自动验收 **PASS**，总 **34341 ms** |
+
+回归：`cargo test -p agent-team` 780+11+10、`cargo test -p timeflow-ai` 78、`npm run build`（`apps/desktop`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
+
+## 8. 尚未完成（后续迭代）
+
+- 常驻 ACP 会话、工具审批与 diff 回放。
+- 桌面端 DAG 执行后端目前默认仍是 CLI（`artifact_coder` 可在库中注入，尚未在 UI 增加「结构化 Coder」执行后端选项）。

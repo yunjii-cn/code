@@ -506,6 +506,19 @@ export default function TaskBoard() {
                       <span className="text-zinc-500">{rec.transition}</span>
                       <span className="text-zinc-600 ml-auto">{rec.elapsed_ms}ms</span>
                     </div>
+                    {rec.files_changed && rec.files_changed.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        <span className="text-zinc-600">文件快照：</span>
+                        {rec.files_changed.slice(0, 12).map((f) => (
+                          <span
+                            key={f}
+                            className="rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-400"
+                          >
+                            {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <pre className="text-zinc-500 whitespace-pre-wrap max-h-28 overflow-auto">
                       {rec.output.slice(0, 2000)}
                     </pre>

@@ -184,6 +184,7 @@ pub fn run() {
             commands::team::execute_tool_full,
             // 流式输出命令（M4.0 D3）
             commands::team::stream_agent_thinking,
+            commands::team::cancel_agent_stream,
             commands::team::agent_chat,
             commands::team::execute_project_task,
             commands::team::stream_task_progress,

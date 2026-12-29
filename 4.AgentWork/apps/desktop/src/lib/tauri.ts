@@ -431,6 +431,8 @@ export interface TaskExecutionRecord {
   elapsed_ms: number;
   transition: string;
   output: string;
+  /** 本任务工作目录内发生变动的文件（快照 diff） */
+  files_changed?: string[];
 }
 
 /** 工作流概览 */
@@ -574,8 +576,16 @@ export interface AgentChatResult {
 }
 
 /** 流式推送 Agent 思考过程（真实 LLM + 工具调用） */
-export async function streamAgentThinking(requirement: string): Promise<string> {
-  return invoke<string>("stream_agent_thinking", { requirement });
+export async function streamAgentThinking(
+  requirement: string,
+  sessionId?: string
+): Promise<string> {
+  return invoke<string>("stream_agent_thinking", { requirement, sessionId });
+}
+
+/** 中断后端 AgentLoop（ChatPanel「停止」按钮） */
+export async function cancelAgentStream(sessionId?: string): Promise<string> {
+  return invoke<string>("cancel_agent_stream", { sessionId });
 }
 
 /** 非流式调用 AgentLoop */

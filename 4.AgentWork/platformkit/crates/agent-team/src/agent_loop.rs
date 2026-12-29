@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use timeflow_ai::{LlmEngine, LlmMessage, LlmStreamEvent};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Agent 循环配置
 #[derive(Debug, Clone)]
@@ -66,6 +66,53 @@ pub struct AgentLoopResult {
     pub total_tokens: u64,
     /// 耗时（毫秒）
     pub elapsed_ms: u64,
+    /// 是否被用户主动中断
+    pub cancelled: bool,
+}
+
+/// 中断令牌（ChatPanel 的「停止」按钮 → 中断后端 AgentLoop）
+///
+/// `cancel()` 可跨任务调用；`AgentLoop` 在模型请求与工具执行两处通过 `select!`
+/// 竞速此令牌，触发后立即丢弃正在进行的请求/工具 future，实现真实中断。
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    tx: watch::Sender<bool>,
+    // 保持至少一个 receiver 存活，否则 watch::Sender::send 会因无订阅者而失败
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    /// 创建未中断的令牌
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self { tx, rx }
+    }
+
+    /// 请求中断（幂等）
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// 是否已中断
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// 等待中断信号
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// 流式事件发射器
@@ -77,6 +124,15 @@ pub struct AgentLoop<'a> {
     tools: Arc<ToolRegistry>,
     config: AgentLoopConfig,
     emitter: Option<EventEmitter>,
+    cancel: Option<CancelToken>,
+}
+
+/// 等待中断令牌；无令牌时永不就绪
+async fn wait_cancel(cancel: &Option<CancelToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 impl<'a> AgentLoop<'a> {
@@ -91,6 +147,7 @@ impl<'a> AgentLoop<'a> {
             tools,
             config,
             emitter: None,
+            cancel: None,
         }
     }
 
@@ -98,6 +155,16 @@ impl<'a> AgentLoop<'a> {
     pub fn with_emitter(mut self, emitter: EventEmitter) -> Self {
         self.emitter = Some(emitter);
         self
+    }
+
+    /// 绑定中断令牌（前端「停止生成」）
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().map(|t| t.is_cancelled()).unwrap_or(false)
     }
 
     fn emit(&self, event: StreamEvent) {
@@ -144,7 +211,10 @@ impl<'a> AgentLoop<'a> {
         let mut final_content = String::new();
         let mut rounds = 0usize;
 
-        for round in 1..=self.config.max_rounds {
+        'rounds: for round in 1..=self.config.max_rounds {
+            if self.is_cancelled() {
+                break 'rounds;
+            }
             rounds = round;
             let (tx, mut rx) = mpsc::channel(64);
             let collector = tokio::spawn(async move {
@@ -157,20 +227,25 @@ impl<'a> AgentLoop<'a> {
                 text
             });
 
-            let response = match self
-                .engine
-                .chat_stream_with_tools(messages.clone(), tool_defs.clone(), tx)
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    self.emit(StreamEvent::Error {
-                        workflow_id: self.config.workflow_id.clone(),
-                        task_id: Some(self.config.task_id.clone()),
-                        message: err.to_string(),
-                        retryable: false,
-                    });
-                    return Err(TeamError::Other(format!("AgentLoop 模型调用失败: {err}")));
+            let response = tokio::select! {
+                res = self.engine.chat_stream_with_tools(messages.clone(), tool_defs.clone(), tx) => {
+                    match res {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            collector.abort();
+                            self.emit(StreamEvent::Error {
+                                workflow_id: self.config.workflow_id.clone(),
+                                task_id: Some(self.config.task_id.clone()),
+                                message: err.to_string(),
+                                retryable: false,
+                            });
+                            return Err(TeamError::Other(format!("AgentLoop 模型调用失败: {err}")));
+                        }
+                    }
+                }
+                _ = wait_cancel(&self.cancel) => {
+                    collector.abort();
+                    break 'rounds;
                 }
             };
             let streamed = collector.await.unwrap_or_default();
@@ -212,12 +287,30 @@ impl<'a> AgentLoop<'a> {
                     status: ToolCallStatus::Started,
                 });
 
+                if self.is_cancelled() {
+                    break;
+                }
                 let request = ToolRequest {
                     tool_name: call.name.clone(),
                     params: parse_tool_params(&arguments),
                 };
                 let t0 = Instant::now();
-                let result = self.tools.execute(request).await;
+                let result = tokio::select! {
+                    res = self.tools.execute(request) => res,
+                    _ = wait_cancel(&self.cancel) => {
+                        self.emit(StreamEvent::ToolCall {
+                            workflow_id: self.config.workflow_id.clone(),
+                            task_id: self.config.task_id.clone(),
+                            role_id: self.config.role_id.clone(),
+                            tool_name: call.name.clone(),
+                            arguments: arguments.clone(),
+                            status: ToolCallStatus::Failed {
+                                error: "已中断".to_string(),
+                            },
+                        });
+                        break;
+                    }
+                };
                 let duration_ms = t0.elapsed().as_millis() as u64;
 
                 let output = match result {
@@ -293,6 +386,10 @@ impl<'a> AgentLoop<'a> {
             }
         }
 
+        let cancelled = self.is_cancelled();
+        if cancelled {
+            final_content = "[已中断]".to_string();
+        }
         session.total_tokens = total_tokens;
         if let Some(db_path) = &self.config.session_db {
             if let Some(parent) = db_path.parent() {
@@ -324,6 +421,7 @@ impl<'a> AgentLoop<'a> {
             session,
             total_tokens,
             elapsed_ms,
+            cancelled,
         })
     }
 }
@@ -434,5 +532,62 @@ mod tests {
         let store = SessionStore::open(dir.path().join("sessions/state.db")).unwrap();
         assert_eq!(store.session_count().unwrap(), 1);
         assert_eq!(store.total_tool_calls().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_loop_cancel_stops_before_tool_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "should not be read").unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FileToolProvider::new(dir.path())));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let token = CancelToken::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_clone = events.clone();
+        let cancel_clone = token.clone();
+        let emitter: EventEmitter = Arc::new(move |evt| {
+            events_clone.lock().unwrap().push(evt.event_type().to_string());
+            // 第一次 tool_call（Started）即触发中断，工具不应真正执行
+            if evt.event_type() == "tool_call" {
+                cancel_clone.cancel();
+            }
+        });
+
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), AgentLoopConfig::default())
+            .with_emitter(emitter)
+            .with_cancel(token.clone());
+        let result = loop_.run("读取 hello.txt").await.unwrap();
+
+        assert!(result.cancelled);
+        assert_eq!(result.content, "[已中断]");
+        assert_eq!(result.tool_calls.len(), 0);
+        assert!(token.is_cancelled());
+        assert!(events.lock().unwrap().contains(&"done".to_string()));
+    }
+
+    #[tokio::test]
+    async fn agent_loop_pre_cancelled_skips_model_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let token = CancelToken::new();
+        token.cancel();
+
+        let loop_ = AgentLoop::new(
+            &engine,
+            Arc::new(ToolRegistry::new()),
+            AgentLoopConfig::default(),
+        )
+        .with_cancel(token);
+        let result = loop_.run("任意问题").await.unwrap();
+
+        assert!(result.cancelled);
+        assert_eq!(result.rounds, 0);
+        assert_eq!(result.content, "[已中断]");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
     }
 }
