@@ -69,6 +69,8 @@ mod executor;
 mod dag_executor;
 mod workspace_lease;
 mod workspace_snapshot;
+mod session_bridge;
+mod file_merge;
 
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, EventEmitter};
@@ -81,6 +83,11 @@ pub use approval_policy::{
 };
 pub use acp::{AcpConfig, serve, serve_stdio, trim_history};
 pub use acp_session::{AcpSessionRecord, AcpSessionStore};
+pub use session_bridge::{
+    acp_to_session, append_turn_to_acp, export_messages_to_acp, export_session_to_acp,
+    history_to_messages, import_acp_session, source_acp_id, llm_message_to_turn,
+    messages_to_history, session_to_acp, turn_to_llm_message, BridgeMessage, ImportedSession,
+};
 pub use workspace_lease::{
     LeaseError, WorkspaceLease, WorkspaceLeaseGuard, WorkspaceLeaseStore, DEFAULT_LEASE_TTL_SECS,
 };
@@ -93,6 +100,11 @@ pub use dag_executor::{
 pub use workspace_snapshot::{
     FileDiff, FileDiffStatus, FileFingerprint, WorkspaceDiff, WorkspaceSnapshot,
     MAX_DIFF_EVIDENCE_CHARS, MAX_SNAPSHOT_FILES,
+};
+pub use file_merge::{
+    checkpoint_path, delete_checkpoint, list_checkpoints, merge_directories, save_checkpoint,
+    three_way_merge_lines, CheckpointInfo, FileMergeEntry, MergeReport, MergeStatus, MergeStrategy,
+    MAX_MERGE_LINES, MAX_MERGE_FILE_BYTES,
 };
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,

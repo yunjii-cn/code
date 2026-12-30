@@ -183,7 +183,40 @@
 
 回归：`cargo test -p agent-team` **797+11+10**、`cargo test -p timeflow-ai` **78×5 稳定通过**、`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过。
 
-## 12. 尚未完成（后续迭代）
+## 12. P9：会话双向导入与文件级 diff 合并（2026-12-30 续，§12 剩余项收官）
 
-- 桌面端 `ChatPanel` 与独立 ACP 会话历史的双向导入（当前桌面端可查看/删除 ACP 会话，但聊天输入框仍只驱动本进程 `AgentLoop` + SQLite `SessionStore`）。
-- 多客户端并发编辑同一工作目录时的文件级 diff 合并策略（当前由租约保证独占，不做并发合并）。
+### P9a 桌面端 `ChatPanel` ↔ 独立 ACP 会话历史双向导入
+
+- 新增 core `session_bridge.rs`：`LlmMessage` ↔ `TurnRecord`、`AcpSessionRecord` ↔ `SessionRecord` 转换；
+  `import_acp_session` / `export_messages_to_acp` / `export_session_to_acp` / `append_turn_to_acp`，
+  以及 `AcpSessionStore::generate_id()`（`sess_{ms}_{pid}_{seq}`）。
+- **身份与所有权边界**：`session/load` 要求 `record.owner == clientInfo.name`，故导入外部客户端会话时
+  **原文件保持不动**，另派生一份 `owner="aw-desktop"` 的关联 ACP 会话 + SQLite 记录（`acp:<linkedId>`，
+  `tags=["acp-import","source:<源ID>"]`）；桌面端导出时由调用方显式指定目标 `owner`，绝不冒充其他客户端。
+- `stream_agent_thinking` 新增 `acp_session_id`：关联会话时用 `AgentLoop::with_history` 注入真实历史
+  （而非仅前端文本上下文），每轮结束后写回 ACP 会话文件与 SQLite；非关联会话行为不变。
+- 桌面命令：`import_acp_session_to_desktop` / `list_desktop_sessions` / `load_desktop_session` /
+  `export_chat_to_acp` / `export_desktop_session_to_acp`。`ChatPanel` ACP 面板每条会话增加「导入对话」，
+  页脚增加「导出当前对话」与桌面 SQLite 会话重载列表，标题栏显示关联状态与「解除」。
+- 实测（`tests/session_bridge_e2e.py` + 示例 `session_bridge_demo`）：外部 `dyt` 会话导入派生后，
+  `aw-desktop` 可 `session/load`、`dyt` 被 `-32010` 拦截；桌面导出的会话反之；原会话文件字节不变。
+
+### P9b 文件级 diff 合并策略（保留租约独占）
+
+- 新增 core `file_merge.rs`：目录检查点（`save_checkpoint` / `list_checkpoints` /
+  `checkpoint_path` / `delete_checkpoint`，落在 `<root>/.aw/workspace-checkpoints/`）与
+  行级 diff3 三路合并（`three_way_merge_lines` / `merge_directories`）。
+- **不绕过租约**：租约仍保证写独占；多客户端改动以检查点形式显式带入，由持有租约的桌面端
+  逐文件预览/决策/应用。`apply=false` 仅产出报告，`apply=true` 才以临时文件 + rename 写入 ours 目录。
+- 状态机：`identical` / `ours_only` / `theirs_only` / `auto_merged` / `conflict` /
+  `delete_vs_modify` / `binary` / `skipped`；冲突文件支持逐文件策略 `auto`（不覆盖，默认）/
+  `ours` / `theirs` / `markers`（冲突标记），单侧删除可自动传播，二进制与超限文件安全跳过。
+- 桌面命令：`save_workspace_checkpoint` / `list_workspace_checkpoints` /
+  `delete_workspace_checkpoint` / `preview_file_merge` / `apply_file_merge`；`ChatPanel` 页脚新增
+  「文件合并」折叠面板（保存检查点、选基线/对方、预览、逐文件策略、应用）。
+- 实测（`tests/file_merge_e2e.py` + 示例 `file_merge_demo`）：检查点元数据、不重叠改动自动合并、
+  同区域冲突与删除/修改冲突按策略应用、新增文件合入全链路 PASS。
+
+回归：`cargo test -p agent-team` **805+11+10**、`cargo test -p timeflow-ai` **78**、
+`npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过；
+原有三个 ACP 端到端脚本回归通过。§12 两项剩余项已全部完成。

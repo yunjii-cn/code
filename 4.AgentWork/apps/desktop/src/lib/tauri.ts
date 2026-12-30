@@ -586,9 +586,14 @@ export interface AgentChatResult {
 /** 流式推送 Agent 思考过程（真实 LLM + 工具调用） */
 export async function streamAgentThinking(
   requirement: string,
-  sessionId?: string
+  sessionId?: string,
+  acpSessionId?: string | null
 ): Promise<string> {
-  return invoke<string>("stream_agent_thinking", { requirement, sessionId });
+  return invoke<string>("stream_agent_thinking", {
+    requirement,
+    sessionId,
+    acpSessionId: acpSessionId ?? null,
+  });
 }
 
 /** 中断后端 AgentLoop（ChatPanel「停止」按钮） */
@@ -734,6 +739,130 @@ export async function releaseWorkspaceLease(
   return invoke<boolean>("release_workspace_lease", {
     confirm: true,
     reason: reason ?? "桌面端用户手动释放",
+  });
+}
+
+/** 桌面端 SQLite 会话 ↔ 独立 ACP 会话双向导入（§12） */
+export interface ImportedSessionView {
+  sessionId: string;
+  linkedAcpSessionId: string;
+  messages: AcpMessageView[];
+}
+
+export interface DesktopSessionSummary {
+  sessionId: string;
+  title: string;
+  employeeId: string;
+  tags: string[];
+  turnCount: number;
+}
+
+export async function importAcpSessionToDesktop(
+  sessionId: string,
+  owner?: string
+): Promise<ImportedSessionView> {
+  return invoke<ImportedSessionView>("import_acp_session_to_desktop", {
+    sessionId,
+    owner: owner ?? null,
+  });
+}
+
+export async function listDesktopSessions(): Promise<DesktopSessionSummary[]> {
+  return invoke<DesktopSessionSummary[]>("list_desktop_sessions");
+}
+
+export async function loadDesktopSession(
+  sessionId: string
+): Promise<ImportedSessionView> {
+  return invoke<ImportedSessionView>("load_desktop_session", { sessionId });
+}
+
+export async function exportChatToAcp(
+  messages: AcpMessageView[],
+  owner?: string,
+  sessionId?: string
+): Promise<AcpSessionSummary> {
+  return invoke<AcpSessionSummary>("export_chat_to_acp", {
+    messages,
+    owner: owner ?? null,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export async function exportDesktopSessionToAcp(
+  sessionId: string,
+  owner?: string
+): Promise<AcpSessionSummary> {
+  return invoke<AcpSessionSummary>("export_desktop_session_to_acp", {
+    sessionId,
+    owner: owner ?? null,
+  });
+}
+
+/** 文件级 diff 合并与工作目录检查点（§12） */
+export interface CheckpointInfo {
+  name: string;
+  createdAt: string;
+  fileCount: number;
+}
+
+export type MergeStatus =
+  | "identical"
+  | "ours_only"
+  | "theirs_only"
+  | "auto_merged"
+  | "conflict"
+  | "delete_vs_modify"
+  | "binary"
+  | "skipped";
+
+export type MergeStrategy = "auto" | "ours" | "theirs" | "markers";
+
+export interface FileMergeEntry {
+  path: string;
+  status: MergeStatus;
+  strategy: MergeStrategy;
+  conflicts: number;
+  content: string | null;
+  note: string;
+}
+
+export interface MergeReport {
+  base: string;
+  ours: string;
+  theirs: string;
+  applied: boolean;
+  entries: FileMergeEntry[];
+}
+
+export async function saveWorkspaceCheckpoint(name: string): Promise<CheckpointInfo> {
+  return invoke<CheckpointInfo>("save_workspace_checkpoint", { name });
+}
+
+export async function listWorkspaceCheckpoints(): Promise<CheckpointInfo[]> {
+  return invoke<CheckpointInfo[]>("list_workspace_checkpoints");
+}
+
+export async function deleteWorkspaceCheckpoint(name: string): Promise<boolean> {
+  return invoke<boolean>("delete_workspace_checkpoint", { name });
+}
+
+export async function previewFileMerge(
+  baseName: string,
+  theirsName: string
+): Promise<MergeReport> {
+  return invoke<MergeReport>("preview_file_merge", { baseName, theirsName });
+}
+
+export async function applyFileMerge(
+  baseName: string,
+  theirsName: string,
+  resolutions: Record<string, MergeStrategy>
+): Promise<MergeReport> {
+  return invoke<MergeReport>("apply_file_merge", {
+    baseName,
+    theirsName,
+    resolutions,
   });
 }
 

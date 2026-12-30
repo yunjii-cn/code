@@ -52,6 +52,17 @@ impl AcpSessionStore {
         root.as_ref().join(".aw").join("acp-sessions")
     }
 
+    /// 生成跨进程唯一的 ACP 会话 ID：`sess_{timestamp_ms}_{pid}_{seq}`
+    pub fn generate_id() -> String {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("sess_{ms}_{}_{seq}", std::process::id())
+    }
+
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| {

@@ -1620,10 +1620,36 @@ fn prepare_agent_context(
 pub async fn stream_agent_thinking(
     requirement: String,
     session_id: Option<String>,
+    acp_session_id: Option<String>,
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<String> {
-    let (engine, tools, config) = prepare_agent_context(&state)?;
+    let root = workspace_root(&state);
+    let acp_dir = agent_team::AcpSessionStore::default_dir(&root);
+    // 关联桌面归属的 ACP 会话时，用其完整历史驱动 AgentLoop（而非仅前端文本上下文）
+    let linked_history = match &acp_session_id {
+        Some(id) => {
+            let store = agent_team::AcpSessionStore::open(&acp_dir)
+                .map_err(|e| crate::AppError::Other(e.to_string()))?;
+            let record = store
+                .load(id)
+                .map_err(|e| crate::AppError::Other(e.to_string()))?
+                .ok_or_else(|| crate::AppError::Other(format!("关联 ACP 会话不存在: {id}")))?;
+            if record.owner != "aw-desktop" {
+                return Err(crate::AppError::Other(format!(
+                    "ACP 会话 {} 归属其他客户端（{}），请先通过「导入对话」派生桌面会话",
+                    id, record.owner
+                )));
+            }
+            Some(record.history)
+        }
+        None => None,
+    };
+    let (engine, tools, mut config) = prepare_agent_context(&state)?;
+    if linked_history.is_some() {
+        // 历史由 session_bridge 统一回写，避免 AgentLoop 的独立会话库覆盖同一条记录
+        config.session_db = None;
+    }
     let emitter: agent_team::EventEmitter = std::sync::Arc::new(move |evt| {
         let _ = app_handle.emit("agent_stream", &evt);
     });
@@ -1633,6 +1659,9 @@ pub async fn stream_agent_thinking(
     let mut loop_ = agent_team::AgentLoop::new(engine.as_ref(), tools, config)
         .with_emitter(emitter)
         .with_cancel(token);
+    if let Some(history) = linked_history {
+        loop_ = loop_.with_history(history);
+    }
     let approval_on = state
         .team
         .approval_enabled
@@ -1653,6 +1682,24 @@ pub async fn stream_agent_thinking(
     state.team.approvals.lock().unwrap().clear();
     state.team.pending_approval_requests.lock().unwrap().clear();
     let result = result.map_err(|e| crate::AppError::Other(e.to_string()))?;
+    // 关联 ACP 会话：追加本轮问答并同步到 SQLite（双向导入的写回端）
+    if let Some(acp_id) = acp_session_id {
+        let record = agent_team::append_turn_to_acp(&acp_dir, &acp_id, &requirement, &result.content)
+            .map_err(|e| crate::AppError::Other(e.to_string()))?;
+        let db_path = agent_team::SessionStore::default_db_path(&root);
+        let store = agent_team::SessionStore::open(&db_path)
+            .map_err(|e| crate::AppError::Other(e.to_string()))?;
+        let source = store
+            .load(&format!("acp:{acp_id}"))
+            .map_err(|e| crate::AppError::Other(e.to_string()))?
+            .as_ref()
+            .and_then(agent_team::source_acp_id)
+            .map(str::to_string);
+        let session = agent_team::acp_to_session(&record, source.as_deref());
+        store
+            .save(&session)
+            .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    }
     Ok(result.content)
 }
 
@@ -2327,4 +2374,255 @@ pub async fn release_workspace_lease(
         .map_err(|e| crate::AppError::Other(e.to_string()))?;
     guard.release();
     Ok(true)
+}
+
+// ===== 桌面端 SQLite 会话 ↔ 独立 ACP 会话双向导入（§12） =====
+
+/// 导入后的会话视图（前端可直接渲染并关联继续对话）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedSessionView {
+    pub session_id: String,
+    pub linked_acp_session_id: String,
+    pub messages: Vec<AcpMessageView>,
+}
+
+/// 桌面端 SQLite 会话摘要
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub employee_id: String,
+    pub tags: Vec<String>,
+    pub turn_count: usize,
+}
+
+fn desktop_session_store(state: &tauri::State<'_, crate::AppState>) -> AppResult<agent_team::SessionStore> {
+    let path = agent_team::SessionStore::default_db_path(&aw_root(state));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    agent_team::SessionStore::open(&path).map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+fn acp_dir(state: &tauri::State<'_, crate::AppState>) -> std::path::PathBuf {
+    agent_team::AcpSessionStore::default_dir(aw_root(state))
+}
+
+fn to_message_views(messages: Vec<agent_team::BridgeMessage>) -> Vec<AcpMessageView> {
+    messages
+        .into_iter()
+        .map(|m| AcpMessageView {
+            role: m.role,
+            content: m.content,
+        })
+        .collect()
+}
+
+/// 把独立 ACP 会话导入桌面端：写 SQLite + 派生 owner=aw-desktop 的关联会话，原会话不动
+#[tauri::command]
+pub async fn import_acp_session_to_desktop(
+    session_id: String,
+    owner: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<ImportedSessionView> {
+    let imported = agent_team::import_acp_session(
+        &acp_dir(&state),
+        &desktop_session_store(&state)?,
+        &session_id,
+        &aw_root(&state),
+        owner.as_deref().unwrap_or("aw-desktop"),
+    )
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(ImportedSessionView {
+        session_id: imported.session_id,
+        linked_acp_session_id: imported.linked_acp_session_id,
+        messages: to_message_views(imported.messages),
+    })
+}
+
+/// 列出桌面端 SQLite 会话（最近更新优先）
+#[tauri::command]
+pub async fn list_desktop_sessions(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Vec<DesktopSessionSummary>> {
+    let store = desktop_session_store(&state)?;
+    Ok(store
+        .list_recent(50)
+        .map_err(|e| crate::AppError::Other(e.to_string()))?
+        .into_iter()
+        .map(|s| {
+            let turn_count = s.turn_count();
+            DesktopSessionSummary {
+                session_id: s.session_id,
+                title: s.title,
+                employee_id: s.employee_id,
+                tags: s.tags,
+                turn_count,
+            }
+        })
+        .collect())
+}
+
+/// 加载桌面端 SQLite 会话历史（含此前从 ACP 导入的会话）
+#[tauri::command]
+pub async fn load_desktop_session(
+    session_id: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<ImportedSessionView> {
+    let store = desktop_session_store(&state)?;
+    let session = store
+        .load(&session_id)
+        .map_err(|e| crate::AppError::Other(e.to_string()))?
+        .ok_or_else(|| crate::AppError::Other(format!("桌面会话不存在: {session_id}")))?;
+    let linked = session_id.strip_prefix("acp:").unwrap_or("").to_string();
+    let messages = agent_team::history_to_messages(
+        &session
+            .turns
+            .iter()
+            .map(agent_team::turn_to_llm_message)
+            .collect::<Vec<_>>(),
+    );
+    Ok(ImportedSessionView {
+        session_id,
+        linked_acp_session_id: linked,
+        messages: to_message_views(messages),
+    })
+}
+
+/// 把当前聊天消息导出为 ACP 会话文件（供匹配 owner 的独立 ACP 进程 `session/load`）
+#[tauri::command]
+pub async fn export_chat_to_acp(
+    messages: Vec<AcpMessageView>,
+    owner: Option<String>,
+    session_id: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<AcpSessionSummary> {
+    let owner = owner.unwrap_or_else(|| "aw-desktop".to_string());
+    let records = messages
+        .into_iter()
+        .map(|m| agent_team::BridgeMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect::<Vec<_>>();
+    let rec = agent_team::export_messages_to_acp(
+        &acp_dir(&state),
+        &records,
+        &aw_root(&state),
+        &owner,
+        session_id,
+    )
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(AcpSessionSummary {
+        session_id: rec.session_id,
+        cwd: rec.cwd.to_string_lossy().to_string(),
+        owner: rec.owner,
+        updated_at: rec.updated_at,
+        history_length: rec.history.len(),
+    })
+}
+
+/// 把桌面端 SQLite 会话导出为 ACP 会话文件
+#[tauri::command]
+pub async fn export_desktop_session_to_acp(
+    session_id: String,
+    owner: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<AcpSessionSummary> {
+    let rec = agent_team::export_session_to_acp(
+        &acp_dir(&state),
+        &desktop_session_store(&state)?,
+        &session_id,
+        &aw_root(&state),
+        owner.as_deref().unwrap_or("aw-desktop"),
+    )
+    .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(AcpSessionSummary {
+        session_id: rec.session_id,
+        cwd: rec.cwd.to_string_lossy().to_string(),
+        owner: rec.owner,
+        updated_at: rec.updated_at,
+        history_length: rec.history.len(),
+    })
+}
+
+// ===== 文件级 diff 合并与工作目录检查点（§12） =====
+
+/// 保存当前工作目录为只读检查点（基线 / 客户端改动副本）
+#[tauri::command]
+pub async fn save_workspace_checkpoint(
+    name: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::CheckpointInfo> {
+    agent_team::save_checkpoint(&aw_root(&state), &name)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 列出工作目录检查点
+#[tauri::command]
+pub async fn list_workspace_checkpoints(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Vec<agent_team::CheckpointInfo>> {
+    agent_team::list_checkpoints(&aw_root(&state))
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 删除检查点
+#[tauri::command]
+pub async fn delete_workspace_checkpoint(
+    name: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<bool> {
+    agent_team::delete_checkpoint(&aw_root(&state), &name)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+fn merge_checkpoint_dirs(
+    base_name: &str,
+    theirs_name: &str,
+    state: &tauri::State<'_, crate::AppState>,
+) -> AppResult<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    let root = aw_root(state);
+    let base = agent_team::checkpoint_path(&root, base_name)
+        .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    let theirs = agent_team::checkpoint_path(&root, theirs_name)
+        .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    if !base.is_dir() || !theirs.is_dir() {
+        return Err(crate::AppError::Other(
+            "基线与对方版本检查点都必须存在".to_string(),
+        ));
+    }
+    Ok((base, root, theirs))
+}
+
+/// 预览三路合并（base / 当前工作目录 ours / theirs），不写任何文件
+#[tauri::command]
+pub async fn preview_file_merge(
+    base_name: String,
+    theirs_name: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::MergeReport> {
+    let (base, ours, theirs) = merge_checkpoint_dirs(&base_name, &theirs_name, &state)?;
+    agent_team::merge_directories(&base, &ours, &theirs, &std::collections::BTreeMap::new(), false)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 应用三路合并到当前工作目录；resolutions 为逐文件策略（auto/ours/theirs/markers）
+#[tauri::command]
+pub async fn apply_file_merge(
+    base_name: String,
+    theirs_name: String,
+    resolutions: std::collections::BTreeMap<String, String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::MergeReport> {
+    let (base, ours, theirs) = merge_checkpoint_dirs(&base_name, &theirs_name, &state)?;
+    let mut parsed = std::collections::BTreeMap::new();
+    for (path, strategy) in resolutions {
+        parsed.insert(path, agent_team::MergeStrategy::parse(&strategy)
+            .map_err(|e| crate::AppError::Other(e.to_string()))?);
+    }
+    agent_team::merge_directories(&base, &ours, &theirs, &parsed, true)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
 }

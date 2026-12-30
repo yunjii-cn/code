@@ -32,8 +32,14 @@ import { streamAgentThinking, cancelAgentStream, setToolApproval, approveToolCal
   getApprovalPolicy, removeApprovalRule, clearApprovalRules,
   listAcpSessions, getAcpSessionHistory, deleteAcpSession,
   getWorkspaceLease, releaseWorkspaceLease,
+  importAcpSessionToDesktop, listDesktopSessions, loadDesktopSession,
+  exportChatToAcp,
+  saveWorkspaceCheckpoint, listWorkspaceCheckpoints, deleteWorkspaceCheckpoint,
+  previewFileMerge, applyFileMerge,
   type StreamEvent, type ApprovalRule,
   type AcpSessionSummary, type AcpMessageView, type WorkspaceLease,
+  type DesktopSessionSummary, type CheckpointInfo,
+  type MergeReport, type MergeStrategy,
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -126,6 +132,16 @@ export default function ChatPanel() {
   const [acpSessions, setAcpSessions] = useState<AcpSessionSummary[]>([]);
   const [acpLease, setAcpLease] = useState<WorkspaceLease | null>(null);
   const [acpHistory, setAcpHistory] = useState<{ sessionId: string; items: AcpMessageView[] } | null>(null);
+  const [desktopSessions, setDesktopSessions] = useState<DesktopSessionSummary[]>([]);
+  const [linkedAcpSessionId, setLinkedAcpSessionId] = useState<string | null>(null);
+  const [bridgeNotice, setBridgeNotice] = useState<string | null>(null);
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
+  const [checkpointName, setCheckpointName] = useState("");
+  const [baseName, setBaseName] = useState("");
+  const [theirsName, setTheirsName] = useState("");
+  const [mergeReport, setMergeReport] = useState<MergeReport | null>(null);
+  const [resolutions, setResolutions] = useState<Record<string, MergeStrategy>>({});
   /** 对话轮次（D4 多轮上下文） */
   const [roundCount, setRoundCount] = useState(0);
 
@@ -309,19 +325,174 @@ export default function ChatPanel() {
     void refreshPolicy();
   }, [refreshPolicy]);
 
-  /** 读取 ACP 常驻会话与工作目录租约状态 */
+  /** 读取 ACP 常驻会话、桌面 SQLite 会话与工作目录租约状态 */
   const refreshAcp = useCallback(async () => {
     try {
-      const [sessions, lease] = await Promise.all([
+      const [sessions, lease, desk] = await Promise.all([
         listAcpSessions(),
         getWorkspaceLease(),
+        listDesktopSessions(),
       ]);
       setAcpSessions(sessions);
       setAcpLease(lease);
+      setDesktopSessions(desk);
     } catch (err) {
       console.warn("读取 ACP 会话/租约失败:", err);
     }
   }, []);
+
+  /** 将消息历史载入聊天面板（导入 ACP / 重开桌面会话共用） */
+  const applyImportedMessages = useCallback(
+    (items: AcpMessageView[], linkedId: string | null) => {
+      const now = Date.now();
+      const loaded: ChatMessage[] = items
+        .filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim())
+        .map((m, i) => ({
+          id: `imp-${now}-${i}`,
+          role: m.role as MessageRole,
+          content: m.content,
+          timestamp: now + i,
+          status: "sent" as MessageStatus,
+        }));
+      setMessages(loaded.length > 0 ? loaded : [WELCOME_MESSAGE]);
+      setLinkedAcpSessionId(linkedId);
+      setStreamItems([]);
+      setRoundCount(Math.floor(loaded.length / 2));
+      contextRef.current = loaded
+        .slice(-10)
+        .map((m) => `${m.role === "user" ? "用户" : "AI"}: ${m.content}`);
+      setBridgeNotice(linkedId ? `已关联 ACP 会话 ${linkedId}` : "已载入桌面会话（未关联 ACP）");
+    },
+    []
+  );
+
+  /** ACP → 桌面：派生桌面归属的关联会话并载入聊天框 */
+  const handleImportAcpSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const view = await importAcpSessionToDesktop(sessionId);
+        applyImportedMessages(view.messages, view.linkedAcpSessionId);
+        await refreshAcp();
+      } catch (err) {
+        setBridgeNotice(`导入失败：${err}`);
+      }
+    },
+    [applyImportedMessages, refreshAcp]
+  );
+
+  /** 重开桌面 SQLite 会话，若存在 aw-desktop 归属的关联 ACP 会话则自动关联 */
+  const handleLoadDesktopSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const view = await loadDesktopSession(sessionId);
+        const own = acpSessions.some(
+          (s) => s.sessionId === view.linkedAcpSessionId && s.owner === "aw-desktop"
+        );
+        applyImportedMessages(view.messages, own ? view.linkedAcpSessionId : null);
+      } catch (err) {
+        setBridgeNotice(`载入失败：${err}`);
+      }
+    },
+    [acpSessions, applyImportedMessages]
+  );
+
+  /** 桌面 → ACP：把当前聊天记录导出为 ACP 会话文件 */
+  const handleExportChatToAcp = useCallback(async () => {
+    const payload: AcpMessageView[] = messages
+      .filter((m) => m.id !== "welcome" && !m.streaming && m.content.trim())
+      .map((m) => ({ role: m.role, content: m.content }));
+    if (payload.length === 0) {
+      setBridgeNotice("当前没有可导出的对话内容");
+      return;
+    }
+    try {
+      const rec = await exportChatToAcp(payload, "aw-desktop");
+      setBridgeNotice(`已导出 ACP 会话 ${rec.sessionId}（owner=${rec.owner}，${rec.historyLength} 条）`);
+      await refreshAcp();
+    } catch (err) {
+      setBridgeNotice(`导出失败：${err}`);
+    }
+  }, [messages, refreshAcp]);
+
+  /** 刷新工作目录检查点列表，并给出默认基线/对方版本 */
+  const refreshCheckpoints = useCallback(async () => {
+    try {
+      const items = await listWorkspaceCheckpoints();
+      setCheckpoints(items);
+      setBaseName((prev) => prev || items[items.length - 1]?.name || "");
+      setTheirsName((prev) => prev || items[0]?.name || "");
+    } catch (err) {
+      console.warn("读取检查点失败:", err);
+    }
+  }, []);
+
+  const handleSaveCheckpoint = useCallback(async () => {
+    const name = checkpointName.trim();
+    if (!name) return;
+    try {
+      const info = await saveWorkspaceCheckpoint(name);
+      setCheckpointName("");
+      setBaseName((prev) => prev || info.name);
+      setTheirsName(info.name);
+      await refreshCheckpoints();
+      setBridgeNotice(`已保存检查点 ${info.name}（${info.fileCount} 个文件）`);
+    } catch (err) {
+      setBridgeNotice(`保存检查点失败：${err}`);
+    }
+  }, [checkpointName, refreshCheckpoints]);
+
+  const handleDeleteCheckpoint = useCallback(
+    async (name: string) => {
+      try {
+        await deleteWorkspaceCheckpoint(name);
+        setMergeReport(null);
+        await refreshCheckpoints();
+      } catch (err) {
+        setBridgeNotice(`删除检查点失败：${err}`);
+      }
+    },
+    [refreshCheckpoints]
+  );
+
+  const showMergeReport = useCallback((report: MergeReport) => {
+    setMergeReport(report);
+    const initial: Record<string, MergeStrategy> = {};
+    report.entries
+      .filter((e) => e.status === "conflict" || e.status === "delete_vs_modify")
+      .forEach((e) => {
+        initial[e.path] = "markers";
+      });
+    setResolutions(initial);
+  }, []);
+
+  const handlePreviewMerge = useCallback(async () => {
+    if (!baseName || !theirsName) {
+      setBridgeNotice("请先选择基线与对方版本检查点");
+      return;
+    }
+    try {
+      showMergeReport(await previewFileMerge(baseName, theirsName));
+      setBridgeNotice("已生成三路合并预览（未写入文件）");
+    } catch (err) {
+      setBridgeNotice(`预览合并失败：${err}`);
+    }
+  }, [baseName, theirsName, showMergeReport]);
+
+  const handleApplyMerge = useCallback(async () => {
+    if (!mergeReport) return;
+    try {
+      const report = await applyFileMerge(baseName, theirsName, resolutions);
+      showMergeReport(report);
+      await refreshCheckpoints();
+      const auto = report.entries.filter((e) => e.status === "auto_merged").length;
+      const conflicts = report.entries.filter(
+        (e) => e.status === "conflict" || e.status === "delete_vs_modify"
+      ).length;
+      setBridgeNotice(`合并已应用（自动合并 ${auto} 个，冲突 ${conflicts} 个）`);
+    } catch (err) {
+      setBridgeNotice(`应用合并失败：${err}`);
+    }
+  }, [mergeReport, resolutions, baseName, theirsName, showMergeReport, refreshCheckpoints]);
 
   const handleReleaseLease = useCallback(async () => {
     try {
@@ -454,12 +625,16 @@ export default function ChatPanel() {
     }
 
     try {
-      // 构建带上下文的需求（D4 多轮对话）
+      // 关联 ACP 会话时由后端 with_history 注入真实历史；非关联会话沿用文本上下文前缀
       const contextPrefix =
-        contextRef.current.length > 2
+        !linkedAcpSessionId && contextRef.current.length > 2
           ? `[对话上下文（最近${Math.min(contextRef.current.length, 6)}轮）]\n${contextRef.current.slice(-6).join("\n")}\n\n[当前需求]\n`
           : "";
-      await streamAgentThinking(contextPrefix + trimmed, runIdRef.current);
+      await streamAgentThinking(
+        contextPrefix + trimmed,
+        runIdRef.current,
+        linkedAcpSessionId
+      );
     } catch (err) {
       setIsGenerating(false);
       setMessages((prev) => {
@@ -478,7 +653,7 @@ export default function ChatPanel() {
         return prev;
       });
     }
-  }, [input, isGenerating, navigate, approvalEnabled]);
+  }, [input, isGenerating, navigate, approvalEnabled, linkedAcpSessionId]);
 
   /** 中断生成（同步中断后端 AgentLoop，而非仅改前端状态） */
   const handleStop = useCallback(() => {
@@ -540,6 +715,22 @@ export default function ChatPanel() {
           {t("chat.subtitle", { round: roundCount })}
         </span>
         <div className="flex-1" />
+        {linkedAcpSessionId && (
+          <span className="flex items-center gap-1.5 mr-3 text-xs text-zinc-500">
+            <span className="w-1.5 h-1.5 rounded-full bg-brand-500" />
+            ACP 已关联
+            <button
+              type="button"
+              onClick={() => {
+                setLinkedAcpSessionId(null);
+                setBridgeNotice("已解除 ACP 关联，后续对话写入独立桌面会话");
+              }}
+              className="text-zinc-400 hover:text-zinc-200 underline-offset-2 hover:underline"
+            >
+              解除
+            </button>
+          </span>
+        )}
         <button
           onClick={handleClear}
           className="flex items-center gap-1 text-xs text-zinc-500 hover:text-zinc-300 transition-colors"
@@ -751,6 +942,16 @@ export default function ChatPanel() {
             >
               ACP 会话与租约 ({acpSessions.length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMergeOpen((v) => !v);
+                void refreshCheckpoints();
+              }}
+              className="text-zinc-400 hover:text-zinc-200 underline-offset-2 hover:underline"
+            >
+              文件合并 ({checkpoints.length})
+            </button>
             <label className="flex items-center gap-1.5 cursor-pointer text-zinc-400">
               <input
                 type="checkbox"
@@ -762,6 +963,18 @@ export default function ChatPanel() {
             </label>
           </div>
         </div>
+        {bridgeNotice && (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-400">
+            <span className="truncate">{bridgeNotice}</span>
+            <button
+              type="button"
+              onClick={() => setBridgeNotice(null)}
+              className="text-zinc-500 hover:text-zinc-200 shrink-0"
+            >
+              ×
+            </button>
+          </div>
+        )}
         {policyOpen && (
           <div className="mt-2 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 text-xs space-y-1.5 max-h-40 overflow-auto">
             <div className="flex items-center justify-between text-zinc-400">
@@ -819,16 +1032,26 @@ export default function ChatPanel() {
           <div className="mt-2 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 text-xs space-y-2 max-h-48 overflow-auto">
             <div className="flex items-center justify-between gap-2 text-zinc-400">
               <span>工作目录租约：{acpLease ? `${acpLease.owner} · ${acpLease.session_id}` : "空闲"}</span>
-              {acpLease && (
+              <span className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void handleReleaseLease()}
-                  className="text-amber-400 hover:text-amber-300 shrink-0"
-                  title="写入审计日志并释放租约（需确认）"
+                  onClick={() => void handleExportChatToAcp()}
+                  className="text-brand-400 hover:text-brand-300"
+                  title="把当前对话导出为 ACP 会话（owner=aw-desktop）"
                 >
-                  强制释放
+                  导出当前对话
                 </button>
-              )}
+                {acpLease && (
+                  <button
+                    type="button"
+                    onClick={() => void handleReleaseLease()}
+                    className="text-amber-400 hover:text-amber-300"
+                    title="写入审计日志并释放租约（需确认）"
+                  >
+                    强制释放
+                  </button>
+                )}
+              </span>
             </div>
             {acpSessions.length === 0 ? (
               <div className="text-zinc-600">暂无 ACP 常驻会话记录。</div>
@@ -840,6 +1063,14 @@ export default function ChatPanel() {
                       {s.sessionId} <span className="text-zinc-500">· {s.owner} · {s.historyLength} 条</span>
                     </span>
                     <span className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleImportAcpSession(s.sessionId)}
+                        className="text-brand-400 hover:text-brand-300"
+                        title="导入到桌面聊天并派生 aw-desktop 关联会话"
+                      >
+                        导入对话
+                      </button>
                       <button
                         type="button"
                         onClick={() => void handleViewAcpHistory(s.sessionId)}
@@ -868,6 +1099,147 @@ export default function ChatPanel() {
                   )}
                 </div>
               ))
+            )}
+            {desktopSessions.length > 0 && (
+              <div className="border-t border-zinc-700 pt-1.5 space-y-1">
+                <div className="text-zinc-500">桌面 SQLite 会话（可重新载入）</div>
+                {desktopSessions.slice(0, 8).map((s) => (
+                  <div key={s.sessionId} className="flex items-center justify-between gap-2 rounded bg-zinc-800/40 px-2 py-0.5">
+                    <span className="text-zinc-400 truncate" title={s.sessionId}>
+                      {s.title || s.sessionId} <span className="text-zinc-600">· {s.turnCount} 条</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadDesktopSession(s.sessionId)}
+                      className="text-zinc-400 hover:text-zinc-200 shrink-0"
+                    >
+                      载入
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {mergeOpen && (
+          <div className="mt-2 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 text-xs space-y-2 max-h-64 overflow-auto">
+            <div className="flex items-center gap-1.5">
+              <input
+                value={checkpointName}
+                onChange={(e) => setCheckpointName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleSaveCheckpoint();
+                }}
+                placeholder="检查点名称（如 base / client-b）"
+                className="flex-1 rounded bg-zinc-800 px-2 py-1 text-zinc-200 placeholder:text-zinc-600 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSaveCheckpoint()}
+                className="rounded bg-zinc-800 px-2 py-1 text-zinc-300 hover:text-white shrink-0"
+              >
+                保存当前目录
+              </button>
+            </div>
+            {checkpoints.length === 0 ? (
+              <div className="text-zinc-600">暂无检查点。先保存基线，再在另一客户端改动后保存对方版本。</div>
+            ) : (
+              <div className="space-y-1">
+                {checkpoints.map((cp) => (
+                  <div key={cp.name} className="flex items-center justify-between gap-2 rounded bg-zinc-800/60 px-2 py-0.5">
+                    <span className="text-zinc-300 truncate">
+                      {cp.name} <span className="text-zinc-500">· {cp.fileCount} 文件</span>
+                    </span>
+                    <span className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setBaseName(cp.name)}
+                        className={cn(baseName === cp.name ? "text-brand-400" : "text-zinc-500 hover:text-zinc-200")}
+                      >
+                        基线
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTheirsName(cp.name)}
+                        className={cn(theirsName === cp.name ? "text-brand-400" : "text-zinc-500 hover:text-zinc-200")}
+                      >
+                        对方
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCheckpoint(cp.name)}
+                        className="text-zinc-500 hover:text-red-400"
+                        title="删除检查点"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+                <div className="flex items-center gap-2 pt-1 text-zinc-500">
+                  <span>基线 {baseName || "—"} · 对方 {theirsName || "—"}</span>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    onClick={() => void handlePreviewMerge()}
+                    className="text-zinc-300 hover:text-white"
+                  >
+                    预览合并
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleApplyMerge()}
+                    className="text-brand-400 hover:text-brand-300"
+                  >
+                    应用合并
+                  </button>
+                </div>
+              </div>
+            )}
+            {mergeReport && (
+              <div className="border-t border-zinc-700 pt-1.5 space-y-1">
+                <div className="text-zinc-500">
+                  {mergeReport.applied ? "已应用" : "预览"} · {mergeReport.entries.length} 个文件
+                </div>
+                {mergeReport.entries
+                  .filter((e) => e.status !== "identical")
+                  .map((e) => {
+                    const isConflict = e.status === "conflict" || e.status === "delete_vs_modify";
+                    return (
+                      <div key={e.path} className="rounded bg-zinc-800/40 px-2 py-1 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-zinc-300 truncate" title={e.note}>
+                            {e.path} <span className="text-zinc-500">· {e.status}</span>
+                          </span>
+                          {isConflict ? (
+                            <select
+                              value={resolutions[e.path] ?? "auto"}
+                              onChange={(ev) =>
+                                setResolutions((prev) => ({
+                                  ...prev,
+                                  [e.path]: ev.target.value as MergeStrategy,
+                                }))
+                              }
+                              className="rounded bg-zinc-800 text-zinc-200 px-1 py-0.5 outline-none shrink-0"
+                            >
+                              <option value="markers">冲突标记</option>
+                              <option value="ours">保留 ours</option>
+                              <option value="theirs">采用 theirs</option>
+                              <option value="auto">不覆盖</option>
+                            </select>
+                          ) : (
+                            <span className="text-zinc-600 shrink-0">自动</span>
+                          )}
+                        </div>
+                        {isConflict && e.content && (
+                          <pre className="max-h-20 overflow-auto text-[10px] text-zinc-500 whitespace-pre-wrap">
+                            {e.content.slice(0, 600)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
             )}
           </div>
         )}
