@@ -1171,3 +1171,33 @@ export async function openExternalUrl(url: string): Promise<void> {
     await invoke<void>("plugin:shell|open", { path: url });
   }
 }
+
+// 运行态诊断（桌面端启动自检 + 报障导出）
+export interface AiDiagnostics {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  enabled: boolean;
+}
+
+export interface RuntimeDiagnostics {
+  appName: string;
+  version: string;
+  buildTime: string | null;
+  windowTitle: string;
+  startedAt: string;
+  pid: number;
+  appLocalDataDir: string;
+  repoPath: string | null;
+  startupFile: string;
+  ai: AiDiagnostics;
+  executionSettings: ExecutionSettings | null;
+  acpSessionCount: number;
+  workspaceLeaseOwner: string | null;
+  frontendDistFound: boolean;
+}
+
+export async function getRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
+  return invoke<RuntimeDiagnostics>("get_runtime_diagnostics");
+}

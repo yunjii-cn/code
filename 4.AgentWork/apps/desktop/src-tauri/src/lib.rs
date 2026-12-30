@@ -226,6 +226,8 @@ pub fn run() {
             commands::auth::start_um_login,
             commands::auth::get_um_user_info,
             commands::auth::cancel_um_login,
+            // 运行态诊断
+            commands::diagnostics::get_runtime_diagnostics,
         ])
         .setup(|app| {
             tracing::info!("AgentWork 桌面端启动完成");
@@ -246,6 +248,9 @@ pub fn run() {
             // 从持久化存储加载配置
             let handle = app.handle();
             load_persisted_config(handle);
+
+            // 写运行态诊断快照（供打包验收 / 报障导出）
+            commands::diagnostics::write_startup_marker(handle, &version, &title);
 
             Ok(())
         })

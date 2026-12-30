@@ -34,7 +34,9 @@ import {
   setAiEnabled,
   getExecutionSettings,
   setExecutionSettings,
+  getRuntimeDiagnostics,
   type ExecutionSettings,
+  type RuntimeDiagnostics,
   getDefaultRepoPath,
   openFolder,
   exportLogs,
@@ -70,6 +72,7 @@ export default function Settings() {
   const [execSettings, setExecSettings] = useState<ExecutionSettings | null>(null);
   const [execSaving, setExecSaving] = useState(false);
   const [execMessage, setExecMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [runtimeDiag, setRuntimeDiag] = useState<RuntimeDiagnostics | null>(null);
   const [exportingLogs, setExportingLogs] = useState(false);
   const [logMessage, setLogMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -108,6 +111,7 @@ export default function Settings() {
     refreshGitStatus();
     refreshAiConfig();
     refreshExecSettings();
+    refreshRuntimeDiag();
   }, []);
 
   async function autoInitDefaultRepo() {
@@ -160,6 +164,12 @@ export default function Settings() {
     getExecutionSettings()
       .then(setExecSettings)
       .catch((err) => setExecMessage({ type: "error", text: String(err) }));
+  }
+
+  function refreshRuntimeDiag() {
+    getRuntimeDiagnostics()
+      .then(setRuntimeDiag)
+      .catch(() => setRuntimeDiag(null));
   }
 
   async function handleSaveExecSettings() {
@@ -810,6 +820,28 @@ export default function Settings() {
           </h2>
           <div className="bg-zinc-900 rounded-lg p-4 space-y-3">
             <p className="text-xs text-zinc-500 leading-relaxed">{t("settings.diagnostics.desc")}</p>
+            {runtimeDiag && (
+              <div className="rounded border border-zinc-800 bg-zinc-950/60 p-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-zinc-300">运行态快照</span>
+                  <button
+                    onClick={refreshRuntimeDiag}
+                    className="text-xs text-zinc-500 hover:text-zinc-200 flex items-center gap-1"
+                    title="重新读取运行态诊断"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    刷新
+                  </button>
+                </div>
+                <Row label="构建时间" value={runtimeDiag.buildTime ?? "开发模式"} />
+                <Row label="窗口标题" value={runtimeDiag.windowTitle} />
+                <Row label="进程 PID" value={String(runtimeDiag.pid)} />
+                <Row label="模型 / 提供方" value={`${runtimeDiag.ai.model} (${runtimeDiag.ai.provider})`} />
+                <Row label="ACP 会话数" value={String(runtimeDiag.acpSessionCount)} />
+                <Row label="工作目录租约" value={runtimeDiag.workspaceLeaseOwner ?? "空闲"} />
+                <Row label="快照文件" value={runtimeDiag.startupFile} />
+              </div>
+            )}
             <button
               onClick={handleExportLogs}
               disabled={exportingLogs}

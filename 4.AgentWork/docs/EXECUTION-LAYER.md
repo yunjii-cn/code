@@ -297,3 +297,54 @@
 `file_merge_e2e.py` 扩展验证手工编辑优先于策略且可回滚；
 `cargo test -p agent-team` **819+11+10**、`timeflow-ai` **78**、`npm run build` / `tsc --noEmit`、
 `cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 与 5 个 E2E 全部通过。
+
+## 15. P12：真实桌面端打包与运行态验收（2026-12-30 续）
+
+P0–P11 的验证都停在 `cargo check` / 单测 / ACP stdio E2E，桌面 exe 从未真正被拉起。
+P12 把「打包 → 启动 → WebView2 渲染 → 命令与权限 → 关闭清理」闭环成可重复执行的验收。
+
+### P12a 运行态诊断快照
+
+- 桌面端新增 `commands/diagnostics.rs`：`get_runtime_diagnostics` 命令 + 启动时写
+  `<app_local_data_dir>/desktop-startup.json`（含 buildTime、窗口标题、PID、仓库路径、AI 配置脱敏、
+  执行预算、ACP 会话数、租约归属、前端 dist 标记），写入失败仅告警不阻断启动。
+- Settings 页「诊断」区块展示运行态快照并支持刷新，便于报障与打包自检。
+
+### P12b 一键打包与产物校验
+
+- `scripts/build-desktop.bat`（纯 ASCII）：检测 cargo/node → `npm run build` 生成 `.build-version`
+  → 默认 `cargo build --release -p aw-desktop` 产出独立 exe；设置 `AW_DESKTOP_BUNDLES=nsis|msi`
+  时改走 `npx tauri build --bundles <...>` 产出安装器（Tauri CLI 2.11.4 不接受 `none`）
+  → 调用产物校验。
+- `scripts/verify_desktop_release.py`：校验 `dist/index.html`、assets、PE 头（MZ/PE）、
+  构建时间戳是否嵌入 exe、可选启动诊断与构建版本一致性，输出 JSON 报告。
+
+### P12c 真实运行态验收与两处缺陷修复
+
+- `scripts/verify_desktop_runtime.py`：临时给 `tauri.conf.json` 注入
+  `additionalBrowserArgs: --remote-debugging-port=<port>`，编译并拉起真实 exe，
+  通过 CDP 检查 WebView2 页面 URL/DOM 渲染/窗口标题/console 异常/启动快照，
+  并模拟点击「以游客身份进入」→ 跳转 `/settings` 验证 `get_runtime_diagnostics` IPC 与诊断面板；
+  最后 `taskkill /F /T` 清进程树、按原始字节还原配置并重编无调试端口的 exe。
+- 首次实测暴露两处被 `cargo check` 掩盖的真实缺陷，均已修复：
+  1. `tauri.conf.json` 配了 `devUrl: http://localhost:1420` → 独立运行的 debug exe 仍试图连 vite，
+     WebView 停在 `about:blank`（DOM 仅 413 字节）。已移除 `devUrl`，`beforeDevCommand` 改为
+     `npm run build`，dev/debug/独立 exe 统一加载内嵌 `frontendDist`。
+  2. 缺少 `src-tauri/capabilities/default.json`（`gen/schemas/capabilities.json` 为空 `{}`）→
+     前端 `event.listen` 抛 `event.listen not allowed`（×2），设置持久化插件同样被 ACL 拒绝。
+     已补 `core:default` + `shell:default` + `store:default`。
+- 修复后实测 PASS：页面 `http://tauri.localhost/`，DOM 9808 字节、完整渲染登录页，
+  `consoleErrors: []`，窗口标题 `云集智能体工作台 v2026.12.30.1756` 与 `desktop-startup.json`
+  的 PID / buildTime / frontendDistFound 全部一致。
+
+### 回归与交付
+
+- `scripts/build-desktop.bat` 实测产出 `target/release/aw-desktop.exe`（`VER_BUILD_TIME=2026.12.30.1807`），
+  `verify_desktop_release.py` 校验 PE / 时间戳嵌入 / 前端 dist / 启动快照一致，全部 PASS。
+- `verify_desktop_runtime.py --release` 对**真实 release exe** 14 项检查全绿：
+  进程存活、CDP 页面、DOM 渲染、窗口标题与构建版本、启动快照 PID/buildTime/dist、
+  游客登录进入主界面、跳转 `/settings` 后 `get_runtime_diagnostics` IPC 与诊断面板渲染、
+  `consoleErrors: []`；验收结束自动清进程树并还原配置与干净 exe。
+- 代码回归：`cargo test -p agent-team` **819+11+10**、`timeflow-ai` **78**、
+  `npm run build` / `tsc --noEmit`、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge`
+  与 5 个 E2E 全部通过。

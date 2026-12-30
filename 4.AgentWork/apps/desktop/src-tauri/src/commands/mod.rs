@@ -8,3 +8,4 @@ pub mod ai;
 pub mod team;
 pub mod updater;
 pub mod auth;
+pub mod diagnostics;
