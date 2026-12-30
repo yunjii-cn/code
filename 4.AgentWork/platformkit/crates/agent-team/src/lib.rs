@@ -72,6 +72,7 @@ mod workspace_snapshot;
 mod session_bridge;
 mod file_merge;
 mod context_budget;
+mod execution_settings;
 
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, EventEmitter};
@@ -103,12 +104,16 @@ pub use workspace_snapshot::{
     MAX_DIFF_EVIDENCE_CHARS, MAX_SNAPSHOT_FILES,
 };
 pub use file_merge::{
-    checkpoint_path, delete_checkpoint, list_checkpoints, merge_directories, rollback_merge_backup,
-    save_checkpoint, three_way_merge_lines, CheckpointInfo, FileMergeEntry, MergeReport, MergeStatus,
-    MergeStrategy, MAX_MERGE_LINES, MAX_MERGE_FILE_BYTES,
+    checkpoint_path, delete_checkpoint, list_checkpoints, merge_directories,
+    merge_directories_with_edits, rollback_merge_backup, save_checkpoint, three_way_merge_lines,
+    CheckpointInfo, FileMergeEntry, MergeReport, MergeStatus, MergeStrategy, MAX_MERGE_LINES,
+    MAX_MERGE_FILE_BYTES,
 };
 pub use context_budget::{
     fit_history, history_chars, message_chars, sanitize_history, DEFAULT_MAX_HISTORY_CHARS,
+};
+pub use execution_settings::{
+    ExecutionSettings, DEFAULT_ACP_HISTORY_CHARS, SETTINGS_FILE as EXECUTION_SETTINGS_FILE,
 };
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,

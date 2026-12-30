@@ -1599,7 +1599,7 @@ fn prepare_agent_context(
     let mut registry = agent_team::ToolRegistry::new();
     registry.register(std::sync::Arc::new(agent_team::FileToolProvider::new(&root)));
 
-    let config = agent_team::AgentLoopConfig {
+    let mut config = agent_team::AgentLoopConfig {
         workflow_id: format!("wf_agent_{}", chrono::Utc::now().timestamp_millis()),
         task_id: "chat".to_string(),
         role_id: "assistant".to_string(),
@@ -1609,6 +1609,8 @@ fn prepare_agent_context(
         session_db: Some(root.join(".aw").join("sessions").join("state.db")),
         ..Default::default()
     };
+    // 用户设置覆盖内置默认与环境变量（文件损坏时降级默认，不阻断对话）
+    agent_team::ExecutionSettings::load_or_default(&root).apply_to(&mut config);
     Ok((engine, std::sync::Arc::new(registry), config))
 }
 
@@ -2603,19 +2605,29 @@ fn merge_checkpoint_dirs(
 pub async fn preview_file_merge(
     base_name: String,
     theirs_name: String,
+    edits: Option<std::collections::BTreeMap<String, String>>,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<agent_team::MergeReport> {
     let (base, ours, theirs) = merge_checkpoint_dirs(&base_name, &theirs_name, &state)?;
-    agent_team::merge_directories(&base, &ours, &theirs, &std::collections::BTreeMap::new(), false)
-        .map_err(|e| crate::AppError::Other(e.to_string()))
+    agent_team::merge_directories_with_edits(
+        &base,
+        &ours,
+        &theirs,
+        &std::collections::BTreeMap::new(),
+        &edits.unwrap_or_default(),
+        false,
+    )
+    .map_err(|e| crate::AppError::Other(e.to_string()))
 }
 
-/// 应用三路合并到当前工作目录；resolutions 为逐文件策略（auto/ours/theirs/markers）
+/// 应用三路合并到当前工作目录；resolutions 为逐文件策略（auto/ours/theirs/markers），
+/// edits 为用户手工编辑后的最终内容（优先于策略）
 #[tauri::command]
 pub async fn apply_file_merge(
     base_name: String,
     theirs_name: String,
     resolutions: std::collections::BTreeMap<String, String>,
+    edits: Option<std::collections::BTreeMap<String, String>>,
     state: tauri::State<'_, crate::AppState>,
 ) -> AppResult<agent_team::MergeReport> {
     let (base, ours, theirs) = merge_checkpoint_dirs(&base_name, &theirs_name, &state)?;
@@ -2624,8 +2636,15 @@ pub async fn apply_file_merge(
         parsed.insert(path, agent_team::MergeStrategy::parse(&strategy)
             .map_err(|e| crate::AppError::Other(e.to_string()))?);
     }
-    agent_team::merge_directories(&base, &ours, &theirs, &parsed, true)
-        .map_err(|e| crate::AppError::Other(e.to_string()))
+    agent_team::merge_directories_with_edits(
+        &base,
+        &ours,
+        &theirs,
+        &parsed,
+        &edits.unwrap_or_default(),
+        true,
+    )
+    .map_err(|e| crate::AppError::Other(e.to_string()))
 }
 
 /// 从合并自动备份回滚当前工作目录（仅回滚备份清单中的受影响路径）
@@ -2636,4 +2655,25 @@ pub async fn rollback_file_merge(
 ) -> AppResult<Vec<String>> {
     agent_team::rollback_merge_backup(&aw_root(&state), &backup_name)
         .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 读取执行层预算/超时设置（<root>/.aw/execution-settings.json）
+#[tauri::command]
+pub async fn get_execution_settings(
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::ExecutionSettings> {
+    agent_team::ExecutionSettings::load(aw_root(&state))
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 保存执行层预算/超时设置（0 = 关闭裁剪 / 不限制超时）
+#[tauri::command]
+pub async fn set_execution_settings(
+    settings: agent_team::ExecutionSettings,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<agent_team::ExecutionSettings> {
+    settings
+        .save(aw_root(&state))
+        .map_err(|e| crate::AppError::Other(e.to_string()))?;
+    Ok(settings)
 }

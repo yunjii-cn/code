@@ -60,6 +60,19 @@ def main():
     assert info["rolledConflict"] == "ours\n"
     assert info["rolledNewExists"] is False
     print("[merge] 自动备份与回滚恢复 ours PASS")
+
+    # P11c: 手工编辑优先于策略，且同样受自动备份/回滚保护
+    cp = info["customPreview"]
+    assert cp["applied"] is False
+    custom_entry = next(e for e in cp["entries"] if e["path"] == "conflict.txt")
+    assert custom_entry["status"] == "custom" and custom_entry["content"] == "hand merged\n"
+    assert any(e["path"] == "gone.txt" and e["status"] == "delete_vs_modify" for e in cp["entries"])
+    assert (root / "ours" / "conflict.txt").read_text(encoding="utf-8") == "ours\n"
+    assert info["customApplied"]["applied"] is True
+    assert info["customMergedConflict"] == "hand merged\n"
+    assert info["customBackup"].startswith("pre_merge_")
+    assert info["customRolledConflict"] == "ours\n"
+    print("[merge] 手工编辑冲突解决 + 备份回滚 PASS")
     print("文件级 diff 合并端到端实测 PASS")
     return 0
 

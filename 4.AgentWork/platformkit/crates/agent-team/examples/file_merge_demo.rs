@@ -3,7 +3,10 @@
 // 运行：cargo run -p agent-team --example file_merge_demo -- <root>
 // 在 <root> 构造 base / ours / theirs 三个版本与检查点，输出预览与应用的 JSON 报告。
 
-use agent_team::{merge_directories, rollback_merge_backup, save_checkpoint, MergeStrategy};
+use agent_team::{
+    merge_directories, merge_directories_with_edits, rollback_merge_backup, save_checkpoint,
+    MergeStrategy,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -55,6 +58,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("应用合并后缺少自动备份")?;
     let restored = rollback_merge_backup(&ours, &backup)?;
 
+    // 手工编辑合并结果（P11c，优先于策略）
+    let mut edits = BTreeMap::new();
+    edits.insert("conflict.txt".to_string(), "hand merged\n".to_string());
+    let custom_preview =
+        merge_directories_with_edits(&base, &ours, &theirs, &resolutions, &edits, false)?;
+    let custom_applied =
+        merge_directories_with_edits(&base, &ours, &theirs, &resolutions, &edits, true)?;
+    let custom_merged = std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?;
+    let custom_backup = custom_applied
+        .backup_checkpoint
+        .clone()
+        .ok_or("手工编辑应用合并后缺少自动备份")?;
+    rollback_merge_backup(&ours, &custom_backup)?;
+    let custom_rolled = std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?;
+
     println!(
         "{}",
         serde_json::json!({
@@ -70,6 +88,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "rolledApp": std::fs::read_to_string(Path::new(&ours).join("app.txt"))?,
             "rolledConflict": std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?,
             "rolledNewExists": Path::new(&ours).join("theirs_only.txt").exists(),
+            "customPreview": custom_preview,
+            "customApplied": custom_applied,
+            "customMergedConflict": custom_merged,
+            "customBackup": custom_backup,
+            "customRolledConflict": custom_rolled,
         })
     );
     Ok(())

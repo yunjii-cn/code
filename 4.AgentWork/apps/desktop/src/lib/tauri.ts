@@ -814,7 +814,8 @@ export type MergeStatus =
   | "conflict"
   | "delete_vs_modify"
   | "binary"
-  | "skipped";
+  | "skipped"
+  | "custom";
 
 export type MergeStrategy = "auto" | "ours" | "theirs" | "markers";
 
@@ -850,20 +851,23 @@ export async function deleteWorkspaceCheckpoint(name: string): Promise<boolean> 
 
 export async function previewFileMerge(
   baseName: string,
-  theirsName: string
+  theirsName: string,
+  edits?: Record<string, string>
 ): Promise<MergeReport> {
-  return invoke<MergeReport>("preview_file_merge", { baseName, theirsName });
+  return invoke<MergeReport>("preview_file_merge", { baseName, theirsName, edits: edits ?? {} });
 }
 
 export async function applyFileMerge(
   baseName: string,
   theirsName: string,
-  resolutions: Record<string, MergeStrategy>
+  resolutions: Record<string, MergeStrategy>,
+  edits?: Record<string, string>
 ): Promise<MergeReport> {
   return invoke<MergeReport>("apply_file_merge", {
     baseName,
     theirsName,
     resolutions,
+    edits: edits ?? {},
   });
 }
 
@@ -871,6 +875,24 @@ export async function rollbackFileMerge(
   backupName: string
 ): Promise<string[]> {
   return invoke<string[]>("rollback_file_merge", { backupName });
+}
+
+/** 执行层预算与超时设置（0 = 关闭裁剪 / 不限制超时） */
+export interface ExecutionSettings {
+  maxHistoryChars: number;
+  acpHistoryChars: number;
+  toolTimeoutSecs: number;
+  approvalTimeoutSecs: number;
+}
+
+export async function getExecutionSettings(): Promise<ExecutionSettings> {
+  return invoke<ExecutionSettings>("get_execution_settings");
+}
+
+export async function setExecutionSettings(
+  settings: ExecutionSettings
+): Promise<ExecutionSettings> {
+  return invoke<ExecutionSettings>("set_execution_settings", { settings });
 }
 
 /** 非流式调用 AgentLoop */

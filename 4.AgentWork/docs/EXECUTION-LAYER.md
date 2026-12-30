@@ -261,3 +261,39 @@
 `file_merge_e2e.py` 与 `session_bridge_e2e.py` 扩展覆盖回滚与幂等；
 `cargo test -p agent-team` **814+11+10**、`timeflow-ai` **78**、
 `npm run build` / `npm run check`、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 与全部 E2E 通过。
+
+## 14. P11：设置可视化、ACP 字符预算与手工冲突编辑（2026-12-30 续）
+
+把 P10 的「命令行参数级」能力收敛成用户可控设置，并补齐历史预算与冲突解决最后两处体验缺口。
+
+### P11a 执行层预算与超时设置 UI
+
+- 新增 `execution_settings.rs`：`ExecutionSettings { max_history_chars, acp_history_chars, tool_timeout_secs, approval_timeout_secs }`，
+  持久化至 `<root>/.aw/execution-settings.json`（原子写、支持部分字段、范围校验、`0` 表示关闭限制）。
+  优先级：内置默认 < 环境变量 < 用户设置文件；损坏文件在对话链路降级默认、在设置页显式报错。
+- 桌面端新增 `get_execution_settings` / `set_execution_settings` 命令，
+  `prepare_agent_context` 读取设置并应用到 `AgentLoopConfig`；Settings 页新增「执行层预算与超时」区块（四项数字输入 + 保存/重载）。
+
+### P11b ACP `session/load` 字符预算治理
+
+- `acp.rs` 新增 `trim_history_with_budget(messages, max_messages, max_chars) -> (Vec<LlmMessage>, bool)`：
+  先按 `user` 边界做条数裁剪，再用 `fit_history` 做字符预算裁剪，全程维持 `tool_calls ↔ tool` 配对。
+  `trim_history` 保留为兼容包装。
+- `AcpConfig.max_history_chars`（默认 12000，env `AW_ACP_HISTORY_CHARS`）；
+  `serve` 若发现 `<root>/.aw/execution-settings.json` 则以 `acp_history_chars` 覆盖。
+  `session/load` 响应新增 `historyTrimmed` 布尔字段（向后兼容），`session/prompt` 结束后同样按双重预算治理会话历史。
+
+### P11c 合并冲突交互式编辑
+
+- `file_merge.rs` 新增 `merge_directories_with_edits(..., edits, apply)` 与 `MergeStatus::Custom`：
+  用户手工编辑的最终文本优先于 `MergeStrategy`，仅允许差异清单内文本文件，复用路径安全校验、
+  体积上限与 `apply=true` 自动备份/回滚；原 `merge_directories` 委托空 edits 保持不变。
+- 桌面 `preview_file_merge` / `apply_file_merge` 增加可选 `edits` 参数；
+  ChatPanel 合并面板为可编辑文件增加「编辑」内联文本域、「还原自动结果」与 `custom` 状态显示，
+  应用后自动清空编辑态并统计手工编辑文件数。
+
+实测与回归：新增单测 5 项（设置 3、ACP 字符预算 1、手工编辑合并 1）；
+`session_bridge_e2e.py` 扩展验证 `session/load` 字符预算治理（6 → 2 条 + `historyTrimmed=true`），
+`file_merge_e2e.py` 扩展验证手工编辑优先于策略且可回滚；
+`cargo test -p agent-team` **819+11+10**、`timeflow-ai` **78**、`npm run build` / `tsc --noEmit`、
+`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 与 5 个 E2E 全部通过。

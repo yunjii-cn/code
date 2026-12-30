@@ -142,6 +142,9 @@ export default function ChatPanel() {
   const [theirsName, setTheirsName] = useState("");
   const [mergeReport, setMergeReport] = useState<MergeReport | null>(null);
   const [resolutions, setResolutions] = useState<Record<string, MergeStrategy>>({});
+  /** 手工编辑的合并结果（路径 → 最终文本，优先于策略） */
+  const [mergeEdits, setMergeEdits] = useState<Record<string, string>>({});
+  const [editingPath, setEditingPath] = useState<string | null>(null);
   /** 对话轮次（D4 多轮上下文） */
   const [roundCount, setRoundCount] = useState(0);
 
@@ -463,6 +466,10 @@ export default function ChatPanel() {
         initial[e.path] = "markers";
       });
     setResolutions(initial);
+    if (report.applied) {
+      setMergeEdits({});
+      setEditingPath(null);
+    }
   }, []);
 
   const handlePreviewMerge = useCallback(async () => {
@@ -471,6 +478,8 @@ export default function ChatPanel() {
       return;
     }
     try {
+      setMergeEdits({});
+      setEditingPath(null);
       showMergeReport(await previewFileMerge(baseName, theirsName));
       setBridgeNotice("已生成三路合并预览（未写入文件）");
     } catch (err) {
@@ -481,27 +490,42 @@ export default function ChatPanel() {
   const handleApplyMerge = useCallback(async () => {
     if (!mergeReport) return;
     try {
-      const report = await applyFileMerge(baseName, theirsName, resolutions);
+      const report = await applyFileMerge(baseName, theirsName, resolutions, mergeEdits);
       showMergeReport(report);
       await refreshCheckpoints();
       const auto = report.entries.filter((e) => e.status === "auto_merged").length;
+      const custom = report.entries.filter((e) => e.status === "custom").length;
       const conflicts = report.entries.filter(
         (e) => e.status === "conflict" || e.status === "delete_vs_modify"
       ).length;
       setBridgeNotice(
-        `合并已应用（自动合并 ${auto} 个，冲突 ${conflicts} 个）` +
+        `合并已应用（自动合并 ${auto} 个，手工编辑 ${custom} 个，冲突 ${conflicts} 个）` +
           (report.backupCheckpoint ? ` · 已自动备份 ${report.backupCheckpoint}，可随时回滚` : "")
       );
     } catch (err) {
       setBridgeNotice(`应用合并失败：${err}`);
     }
-  }, [mergeReport, resolutions, baseName, theirsName, showMergeReport, refreshCheckpoints]);
+  }, [mergeReport, resolutions, mergeEdits, baseName, theirsName, showMergeReport, refreshCheckpoints]);
+
+  const handleDiscardEdit = useCallback(async (path: string) => {
+    const next = { ...mergeEdits };
+    delete next[path];
+    setMergeEdits(next);
+    setEditingPath(null);
+    try {
+      showMergeReport(await previewFileMerge(baseName, theirsName, next));
+    } catch (err) {
+      setBridgeNotice(`还原自动合并结果失败：${err}`);
+    }
+  }, [mergeEdits, baseName, theirsName, showMergeReport]);
 
   const handleRollbackMerge = useCallback(async (backupName: string) => {
     try {
       const restored = await rollbackFileMerge(backupName);
       setBridgeNotice(`已从 ${backupName} 回滚 ${restored.length} 个文件`);
       setMergeReport(null);
+      setMergeEdits({});
+      setEditingPath(null);
       await refreshCheckpoints();
     } catch (err) {
       setBridgeNotice(`回滚失败：${err}`);
@@ -1167,14 +1191,22 @@ export default function ChatPanel() {
                     <span className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setBaseName(cp.name)}
+                        onClick={() => {
+                          setBaseName(cp.name);
+                          setMergeEdits({});
+                          setEditingPath(null);
+                        }}
                         className={cn(baseName === cp.name ? "text-brand-400" : "text-zinc-500 hover:text-zinc-200")}
                       >
                         基线
                       </button>
                       <button
                         type="button"
-                        onClick={() => setTheirsName(cp.name)}
+                        onClick={() => {
+                          setTheirsName(cp.name);
+                          setMergeEdits({});
+                          setEditingPath(null);
+                        }}
                         className={cn(theirsName === cp.name ? "text-brand-400" : "text-zinc-500 hover:text-zinc-200")}
                       >
                         对方
@@ -1234,36 +1266,90 @@ export default function ChatPanel() {
                   .filter((e) => e.status !== "identical")
                   .map((e) => {
                     const isConflict = e.status === "conflict" || e.status === "delete_vs_modify";
+                    const isEditable = e.status !== "binary" && e.status !== "skipped";
+                    const isCustom = e.status === "custom" || Object.prototype.hasOwnProperty.call(mergeEdits, e.path);
+                    const displayText = mergeEdits[e.path] ?? e.content ?? "";
                     return (
                       <div key={e.path} className="rounded bg-zinc-800/40 px-2 py-1 space-y-0.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-zinc-300 truncate" title={e.note}>
-                            {e.path} <span className="text-zinc-500">· {e.status}</span>
+                            {e.path} <span className="text-zinc-500">· {isCustom ? "custom" : e.status}</span>
                           </span>
-                          {isConflict ? (
-                            <select
-                              value={resolutions[e.path] ?? "auto"}
-                              onChange={(ev) =>
-                                setResolutions((prev) => ({
-                                  ...prev,
-                                  [e.path]: ev.target.value as MergeStrategy,
-                                }))
-                              }
-                              className="rounded bg-zinc-800 text-zinc-200 px-1 py-0.5 outline-none shrink-0"
-                            >
-                              <option value="markers">冲突标记</option>
-                              <option value="ours">保留 ours</option>
-                              <option value="theirs">采用 theirs</option>
-                              <option value="auto">不覆盖</option>
-                            </select>
-                          ) : (
-                            <span className="text-zinc-600 shrink-0">自动</span>
-                          )}
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            {isConflict && !isCustom && (
+                              <select
+                                value={resolutions[e.path] ?? "auto"}
+                                onChange={(ev) =>
+                                  setResolutions((prev) => ({
+                                    ...prev,
+                                    [e.path]: ev.target.value as MergeStrategy,
+                                  }))
+                                }
+                                className="rounded bg-zinc-800 text-zinc-200 px-1 py-0.5 outline-none"
+                              >
+                                <option value="markers">冲突标记</option>
+                                <option value="ours">保留 ours</option>
+                                <option value="theirs">采用 theirs</option>
+                                <option value="auto">不覆盖</option>
+                              </select>
+                            )}
+                            {!isConflict && !isCustom && <span className="text-zinc-600">自动</span>}
+                            {isCustom && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDiscardEdit(e.path)}
+                                className="text-zinc-500 hover:text-amber-300"
+                                title="放弃手工编辑，恢复策略/自动合并结果"
+                              >
+                                还原
+                              </button>
+                            )}
+                            {isEditable && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingPath(editingPath === e.path ? null : e.path)}
+                                className="text-brand-400 hover:text-brand-300"
+                                title="手工编辑最终合并内容（优先于策略）"
+                              >
+                                {editingPath === e.path ? "收起" : "编辑"}
+                              </button>
+                            )}
+                          </span>
                         </div>
-                        {isConflict && e.content && (
-                          <pre className="max-h-20 overflow-auto text-[10px] text-zinc-500 whitespace-pre-wrap">
-                            {e.content.slice(0, 600)}
-                          </pre>
+                        {editingPath === e.path ? (
+                          <div className="space-y-1 pt-1">
+                            <textarea
+                              value={displayText}
+                              onChange={(ev) =>
+                                setMergeEdits((prev) => ({ ...prev, [e.path]: ev.target.value }))
+                              }
+                              rows={7}
+                              spellCheck={false}
+                              className="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 font-mono text-[11px] text-zinc-200 focus:outline-none focus:border-brand-500 resize-y"
+                            />
+                            <div className="flex items-center gap-3 text-[11px] text-zinc-500">
+                              <button
+                                type="button"
+                                onClick={() => setEditingPath(null)}
+                                className="text-brand-400 hover:text-brand-300"
+                              >
+                                完成编辑
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDiscardEdit(e.path)}
+                                className="hover:text-amber-300"
+                              >
+                                还原自动结果
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          (isConflict || isCustom) && displayText && (
+                            <pre className="max-h-20 overflow-auto text-[10px] text-zinc-500 whitespace-pre-wrap">
+                              {displayText.slice(0, 600)}
+                            </pre>
+                          )
                         )}
                       </div>
                     );

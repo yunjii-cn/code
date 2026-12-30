@@ -32,6 +32,9 @@ import {
   getAiConfig,
   setAiConfig,
   setAiEnabled,
+  getExecutionSettings,
+  setExecutionSettings,
+  type ExecutionSettings,
   getDefaultRepoPath,
   openFolder,
   exportLogs,
@@ -64,6 +67,9 @@ export default function Settings() {
   const [aiBaseUrl, setAiBaseUrl] = useState("");
   const [aiSaving, setAiSaving] = useState(false);
   const [aiMessage, setAiMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [execSettings, setExecSettings] = useState<ExecutionSettings | null>(null);
+  const [execSaving, setExecSaving] = useState(false);
+  const [execMessage, setExecMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [exportingLogs, setExportingLogs] = useState(false);
   const [logMessage, setLogMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -101,6 +107,7 @@ export default function Settings() {
       .catch(() => setGitModeState("stealth"));
     refreshGitStatus();
     refreshAiConfig();
+    refreshExecSettings();
   }, []);
 
   async function autoInitDefaultRepo() {
@@ -147,6 +154,27 @@ export default function Settings() {
         }
       })
       .catch(() => setAiConfigState(null));
+  }
+
+  function refreshExecSettings() {
+    getExecutionSettings()
+      .then(setExecSettings)
+      .catch((err) => setExecMessage({ type: "error", text: String(err) }));
+  }
+
+  async function handleSaveExecSettings() {
+    if (!execSettings || execSaving) return;
+    setExecSaving(true);
+    setExecMessage(null);
+    try {
+      const saved = await setExecutionSettings(execSettings);
+      setExecSettings(saved);
+      setExecMessage({ type: "success", text: "执行设置已保存，下一次对话立即生效" });
+    } catch (err) {
+      setExecMessage({ type: "error", text: String(err) });
+    } finally {
+      setExecSaving(false);
+    }
   }
 
   async function handleSaveAiConfig() {
@@ -597,6 +625,85 @@ export default function Settings() {
 
         <section>
           <h2 className="text-sm font-medium text-zinc-400 mb-3 flex items-center gap-2">
+            <Cpu className="w-4 h-4" />
+            执行层预算与超时
+          </h2>
+          <div className="bg-zinc-900 rounded-lg p-4 space-y-3">
+            <p className="text-xs text-zinc-500 leading-relaxed">
+              控制本地 Agent 上下文窗口与等待上限，保存到 &lt;工作目录&gt;/.aw/execution-settings.json；
+              设为 0 表示关闭裁剪或不限制超时。修改后下一次对话生效。
+            </p>
+            {execSettings ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <ExecNumberField
+                    label="上下文字符预算（AgentLoop）"
+                    hint="默认 24000，适配本地 32K 窗口"
+                    value={execSettings.maxHistoryChars}
+                    onChange={(v) => setExecSettings({ ...execSettings, maxHistoryChars: v })}
+                  />
+                  <ExecNumberField
+                    label="ACP 会话加载预算（字符）"
+                    hint="默认 12000，session/load 历史上限"
+                    value={execSettings.acpHistoryChars}
+                    onChange={(v) => setExecSettings({ ...execSettings, acpHistoryChars: v })}
+                  />
+                  <ExecNumberField
+                    label="工具执行超时（秒）"
+                    hint="默认 60，超时回填失败结果"
+                    value={execSettings.toolTimeoutSecs}
+                    onChange={(v) => setExecSettings({ ...execSettings, toolTimeoutSecs: v })}
+                  />
+                  <ExecNumberField
+                    label="审批等待超时（秒）"
+                    hint="默认 300，超时自动拒绝"
+                    value={execSettings.approvalTimeoutSecs}
+                    onChange={(v) => setExecSettings({ ...execSettings, approvalTimeoutSecs: v })}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleSaveExecSettings}
+                    disabled={execSaving}
+                    className="flex items-center gap-2 px-4 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-50 transition-colors text-sm"
+                  >
+                    {execSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                    保存执行设置
+                  </button>
+                  <button
+                    onClick={refreshExecSettings}
+                    className="flex items-center gap-1 px-3 py-2 rounded-lg border border-zinc-700 hover:border-zinc-600 text-xs text-zinc-400 transition-colors"
+                    title="放弃未保存的修改"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    重载
+                  </button>
+                </div>
+                {execMessage && (
+                  <div
+                    className={`flex items-start gap-2 text-sm rounded p-3 ${
+                      execMessage.type === "success"
+                        ? "text-green-400 bg-green-950/30"
+                        : "text-red-400 bg-red-950/30"
+                    }`}
+                  >
+                    {execMessage.type === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    )}
+                    <span className="break-all">{execMessage.text}</span>
+                  </div>
+                )}
+              </>
+            ) : (
+              <p className="text-sm text-zinc-500">{t("common.loading")}</p>
+            )}
+          </div>
+        </section>
+
+        <section>
+          <h2 className="text-sm font-medium text-zinc-400 mb-3 flex items-center gap-2">
             <Palette className="w-4 h-4" />
             {t("settings.section.theme")}
           </h2>
@@ -748,5 +855,35 @@ function Row({ label, value }: { label: string; value: string }) {
       <span className="text-zinc-500">{label}</span>
       <span className="text-zinc-200">{value}</span>
     </div>
+  );
+}
+
+function ExecNumberField({
+  label,
+  hint,
+  value,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <label className="block space-y-1">
+      <span className="text-xs text-zinc-300">{label}</span>
+      <input
+        type="number"
+        min={0}
+        step={1}
+        value={value}
+        onChange={(e) => {
+          const n = Number(e.target.value);
+          onChange(Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0);
+        }}
+        className="w-full bg-zinc-800 border border-zinc-700 rounded px-2.5 py-1.5 text-sm text-zinc-200 focus:outline-none focus:border-brand-500"
+      />
+      <span className="block text-[11px] text-zinc-600">{hint}</span>
+    </label>
   );
 }

@@ -45,6 +45,8 @@ pub struct AcpConfig {
     pub server_version: String,
     /// 常驻会话历史最多保留的消息条数（按 user 边界裁剪）
     pub max_history_messages: usize,
+    /// 常驻会话历史字符预算（0=不裁剪；优先取 <root>/.aw/execution-settings.json）
+    pub max_history_chars: usize,
     /// 是否开启工具权限请求（关闭时跳过审批，直接执行工具）
     pub approval_enabled: bool,
     /// 客户端标识（默认取 env AW_ACP_CLIENT_ID；initialize.clientInfo.name 可覆盖）
@@ -63,6 +65,7 @@ impl Default for AcpConfig {
             server_name: "AgentWork ACP".to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             max_history_messages: 24,
+            max_history_chars: crate::execution_settings::DEFAULT_ACP_HISTORY_CHARS,
             approval_enabled: true,
             client_id: std::env::var("AW_ACP_CLIENT_ID").ok(),
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
@@ -121,23 +124,40 @@ struct AcpSession {
     owner: String,
 }
 
+/// 按条数 + 字符双重预算治理历史，返回（治理后历史, 是否裁剪/净化）
+///
+/// 先按 user 边界保留最近 max_messages 条，再按 max_chars 字符预算压缩/裁剪，
+/// 全程维持 tool_calls ↔ tool 结果配对完整。
+pub fn trim_history_with_budget(
+    messages: Vec<LlmMessage>,
+    max_messages: usize,
+    max_chars: usize,
+) -> (Vec<LlmMessage>, bool) {
+    let clean = crate::context_budget::sanitize_history(&messages);
+    let sanitized = clean.len() != messages.len();
+    let count_capped = if max_messages == 0 || clean.len() <= max_messages {
+        clean
+    } else {
+        let mut start = clean.len() - max_messages;
+        while start < clean.len() && clean[start].role != "user" {
+            start += 1;
+        }
+        if start >= clean.len() {
+            start = clean
+                .iter()
+                .rposition(|m| m.role == "user")
+                .unwrap_or(clean.len());
+        }
+        clean[start..].to_vec()
+    };
+    let count_trimmed = count_capped.len() != messages.len();
+    let (fitted, chars_trimmed) = crate::context_budget::fit_history(&count_capped, max_chars);
+    (fitted, sanitized || count_trimmed || chars_trimmed)
+}
+
 /// 裁剪历史消息：按 user 消息边界保留最近 max 条，避免切断 tool_calls ↔ tool 结果配对
 pub fn trim_history(messages: Vec<LlmMessage>, max: usize) -> Vec<LlmMessage> {
-    let clean = crate::context_budget::sanitize_history(&messages);
-    if max == 0 || clean.len() <= max {
-        return clean;
-    }
-    let mut start = clean.len() - max;
-    while start < clean.len() && clean[start].role != "user" {
-        start += 1;
-    }
-    if start >= clean.len() {
-        start = clean
-            .iter()
-            .rposition(|m| m.role == "user")
-            .unwrap_or(clean.len());
-    }
-    clean[start..].to_vec()
+    trim_history_with_budget(messages, max, 0).0
 }
 
 /// ACP 协议运行时（常驻于进程，持有会话与审批通道）
@@ -516,7 +536,11 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     self.respond_error_data(&tx, req_id, code, &msg, data);
                     return Ok(());
                 }
-                let history = trim_history(record.history.clone(), self.config.max_history_messages);
+                let (history, trimmed) = trim_history_with_budget(
+                    record.history.clone(),
+                    self.config.max_history_messages,
+                    self.config.max_history_chars,
+                );
                 self.sessions.lock().unwrap().insert(
                     session_id.clone(),
                     AcpSession {
@@ -531,7 +555,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     json!({
                         "sessionId": session_id,
                         "cwd": record.cwd,
-                        "historyLength": history.len()
+                        "historyLength": history.len(),
+                        "historyTrimmed": trimmed
                     }),
                 );
             }
@@ -774,7 +799,12 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpRuntime<W> {
                     .into_iter()
                     .filter(|m| m.role != "system")
                     .collect();
-                history = trim_history(history, self.config.max_history_messages);
+                history = trim_history_with_budget(
+                    history,
+                    self.config.max_history_messages,
+                    self.config.max_history_chars,
+                )
+                .0;
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_id) {
                     session.history = history;
                 }
@@ -933,11 +963,17 @@ pub async fn serve_stdio(engine: Box<dyn LlmEngine>, config: AcpConfig) -> Resul
 }
 
 /// 启动 ACP 服务（可注入任意 AsyncBufRead / AsyncWrite，便于测试）
-pub async fn serve<R, W>(engine: Box<dyn LlmEngine>, config: AcpConfig, reader: R, writer: W) -> Result<()>
+pub async fn serve<R, W>(engine: Box<dyn LlmEngine>, mut config: AcpConfig, reader: R, writer: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    // 若工作目录存在用户设置文件，ACP 历史预算以设置为准（与桌面端设置 UI 一致）
+    if crate::execution_settings::ExecutionSettings::path(&config.root).exists() {
+        config.max_history_chars =
+            crate::execution_settings::ExecutionSettings::load_or_default(&config.root)
+                .acp_history_chars;
+    }
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(FileToolProvider::new(&config.root)));
     let policy = Arc::new(
@@ -1045,6 +1081,49 @@ mod tests {
         assert_eq!(trimmed[0].role, "user");
         assert_eq!(trimmed[0].content, "q2");
         assert!(trimmed.iter().all(|m| m.role != "tool"));
+    }
+
+    #[test]
+    fn trim_history_with_budget_respects_chars_and_tool_pairs() {
+        let long = "甲".repeat(400);
+        let mut msgs = Vec::new();
+        for i in 0..4 {
+            msgs.push(LlmMessage::user(format!("问题{i}：{long}")));
+            msgs.push(LlmMessage::assistant_tool_calls(
+                vec![timeflow_ai::ToolCall {
+                    id: format!("c{i}"),
+                    name: "file/read".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                String::new(),
+            ));
+            msgs.push(LlmMessage::tool_result(
+                format!("c{i}"),
+                format!("结果{i}：{long}"),
+            ));
+            msgs.push(LlmMessage::assistant_tool_calls(Vec::new(), format!("答复{i}")));
+        }
+        let (fitted, trimmed) = trim_history_with_budget(msgs.clone(), 100, 1500);
+        assert!(trimmed);
+        assert!(crate::context_budget::history_chars(&fitted) <= 1500 + 200);
+        assert_eq!(fitted[0].role, "user");
+        assert_eq!(fitted[0].content, "问题3：".to_string() + &long);
+        // 保留 tool_calls 时必须有对应 tool 结果
+        for (i, m) in fitted.iter().enumerate() {
+            if let Some(calls) = &m.tool_calls {
+                let expected: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+                let actual: Vec<&str> = fitted[i + 1..]
+                    .iter()
+                    .filter(|x| x.role == "tool")
+                    .filter_map(|x| x.tool_call_id.as_deref())
+                    .take(calls.len())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+        // 预算为 0 时只做条数与协议净化
+        let (unlimited, _) = trim_history_with_budget(msgs, 0, 0);
+        assert_eq!(unlimited.len(), 16);
     }
 
     #[test]

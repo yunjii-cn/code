@@ -209,6 +209,8 @@ pub fn run() {
             commands::team::preview_file_merge,
             commands::team::apply_file_merge,
             commands::team::rollback_file_merge,
+            commands::team::get_execution_settings,
+            commands::team::set_execution_settings,
             commands::team::agent_chat,
             commands::team::execute_project_task,
             commands::team::stream_task_progress,

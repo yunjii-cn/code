@@ -62,6 +62,8 @@ pub enum MergeStatus {
     Binary,
     /// 超过体积/行数上限，跳过
     Skipped,
+    /// 用户手工编辑后的最终内容
+    Custom,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +467,21 @@ pub fn merge_directories(
     resolutions: &BTreeMap<String, MergeStrategy>,
     apply: bool,
 ) -> Result<MergeReport> {
+    merge_directories_with_edits(base, ours, theirs, resolutions, &BTreeMap::new(), apply)
+}
+
+/// 与 `merge_directories` 相同，额外接受 `edits`：用户对指定路径手工编辑后的最终文本。
+///
+/// 手工编辑优先级高于 `MergeStrategy`，会覆盖该文件的冲突/自动合并结果；
+/// 仅允许编辑出现在三方差异清单中的文本文件，并受同样的路径安全与体积上限保护。
+pub fn merge_directories_with_edits(
+    base: &Path,
+    ours: &Path,
+    theirs: &Path,
+    resolutions: &BTreeMap<String, MergeStrategy>,
+    edits: &BTreeMap<String, String>,
+    apply: bool,
+) -> Result<MergeReport> {
     let base_files = collect_files(base)?;
     let ours_files = collect_files(ours)?;
     let theirs_files = collect_files(theirs)?;
@@ -622,6 +639,24 @@ pub fn merge_directories(
             entry.note = format!("{conflicts} 处同区域冲突，需显式策略");
         }
         entries.push(entry);
+    }
+
+    // 应用用户手工编辑：优先于策略，仅允许三方差异清单内的文本文件
+    for (path, text) in edits {
+        safe_rel_key(path)?;
+        if text.len() as u64 > MAX_MERGE_FILE_BYTES {
+            return Err(err(format!("手工编辑内容超过体积上限: {path}")));
+        }
+        let Some(entry) = entries.iter_mut().find(|e| e.path == *path) else {
+            return Err(err(format!("手工编辑路径不在合并清单中: {path}")));
+        };
+        if matches!(entry.status, MergeStatus::Binary | MergeStatus::Skipped) {
+            return Err(err(format!("二进制或超限文件不允许手工编辑: {path}")));
+        }
+        entry.status = MergeStatus::Custom;
+        entry.content = Some(text.clone());
+        entry.conflicts = 0;
+        entry.note = "用户手工编辑合并结果".to_string();
     }
 
     let mut report = MergeReport {
@@ -1016,5 +1051,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ours.join("drop.txt")).unwrap(), "delete me\n");
         assert!(!ours.join("added.txt").exists());
         assert_eq!(std::fs::read_to_string(ours.join("untouched.txt")).unwrap(), "stay\n");
+    }
+
+    #[test]
+    fn manual_edits_resolve_conflicts_and_reject_unsafe_paths() {
+        let (tmp, base, ours, theirs) = dirs();
+        let _ = tmp;
+        std::fs::write(base.join("conflict.txt"), "line1\n").unwrap();
+        std::fs::write(ours.join("conflict.txt"), "ours\n").unwrap();
+        std::fs::write(theirs.join("conflict.txt"), "theirs\n").unwrap();
+
+        let mut edits = BTreeMap::new();
+        edits.insert("conflict.txt".to_string(), "hand merged\n".to_string());
+        let res = merge_directories_with_edits(&base, &ours, &theirs, &BTreeMap::new(), &edits, false).unwrap();
+        assert!(!res.has_conflicts());
+        let entry = res.entries.iter().find(|e| e.path == "conflict.txt").unwrap();
+        assert_eq!(entry.status, MergeStatus::Custom);
+        assert_eq!(entry.content.as_deref(), Some("hand merged\n"));
+        assert_eq!(std::fs::read_to_string(ours.join("conflict.txt")).unwrap(), "ours\n");
+
+        let res = merge_directories_with_edits(&base, &ours, &theirs, &BTreeMap::new(), &edits, true).unwrap();
+        let backup = res.backup_checkpoint.unwrap();
+        assert_eq!(std::fs::read_to_string(ours.join("conflict.txt")).unwrap(), "hand merged\n");
+        rollback_merge_backup(&ours, &backup).unwrap();
+        assert_eq!(std::fs::read_to_string(ours.join("conflict.txt")).unwrap(), "ours\n");
+
+        let mut bad = BTreeMap::new();
+        bad.insert("../escape.txt".to_string(), "pwn".to_string());
+        assert!(merge_directories_with_edits(&base, &ours, &theirs, &BTreeMap::new(), &bad, false).is_err());
+        let mut unknown = BTreeMap::new();
+        unknown.insert("not_in_diff.txt".to_string(), "x".to_string());
+        assert!(merge_directories_with_edits(&base, &ours, &theirs, &BTreeMap::new(), &unknown, false).is_err());
     }
 }

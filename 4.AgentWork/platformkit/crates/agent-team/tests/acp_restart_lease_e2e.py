@@ -118,6 +118,19 @@ class AcpClient:
             self.proc.kill()
 
 
+def read_json_retry(path, attempts=20):
+    """Windows 原子 rename 期间短暂禁止读取，重试消除偶发 PermissionError。"""
+    import time
+    last = None
+    for _ in range(attempts):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, OSError) as e:
+            last = e
+            time.sleep(0.05)
+    raise last
+
+
 def main():
     if not EXE.exists():
         print(f"缺少可执行文件: {EXE}，请先 cargo build -p agent-team --example acp_stdio")
@@ -134,7 +147,7 @@ def main():
         print(f"[init-A] loadSession=true server={init['serverInfo']['name']}")
 
         sid = a.request("session/new", {"cwd": str(root), "mcpServers": []})["sessionId"]
-        lease = json.loads(lease_file.read_text(encoding="utf-8"))
+        lease = read_json_retry(lease_file)
         assert lease["owner"] == "client-A" and lease["session_id"] == sid
         print(f"[session/new] {sid} lease_owner={lease['owner']}")
 
@@ -174,7 +187,7 @@ def main():
             b2.initialize()
             sid_b = b2.request("session/new", {"cwd": str(root), "mcpServers": []})["sessionId"]
             assert sid_b != sid
-            assert json.loads(lease_file.read_text(encoding="utf-8"))["owner"] == "client-B"
+            assert read_json_retry(lease_file)["owner"] == "client-B"
             print(f"[takeover] client-B acquired lease session={sid_b}")
         finally:
             b2.close()

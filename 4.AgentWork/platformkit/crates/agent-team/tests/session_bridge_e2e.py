@@ -142,6 +142,36 @@ def main():
     finally:
         desktop.close()
         external.close()
+
+    # P11b: ACP session/load 字符预算治理（execution-settings.json 生效）
+    exported_file = root / ".aw" / "acp-sessions" / f"{info['exportedAcpSessionId']}.json"
+    rec = json.loads(exported_file.read_text(encoding="utf-8"))
+    base_len = len(rec["history"])
+    rec["history"].extend([
+        {"role": "user", "content": "早期问题：" + "甲" * 200},
+        {"role": "assistant", "content": "早期答复"},
+        {"role": "user", "content": "晚期问题：" + "乙" * 200},
+        {"role": "assistant", "content": "晚期答复"},
+    ])
+    exported_file.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    settings_file = root / ".aw" / "execution-settings.json"
+    settings_file.write_text(json.dumps({"acp_history_chars": 200}), encoding="utf-8")
+    budget_client = AcpClient(ACP_EXE, root, "dyt")
+    try:
+        budget_client.initialize()
+        loaded = budget_client.request("session/load", {
+            "sessionId": info["exportedAcpSessionId"], "cwd": str(root)
+        })
+        assert "error" not in loaded, loaded
+        result = loaded.get("result", loaded)
+        assert result["historyTrimmed"] is True, result
+        assert result["historyLength"] < len(rec["history"]), result
+        assert result["historyLength"] >= 2, result
+        print(f"[bridge] ACP session/load 字符预算治理 PASS "
+              f"({len(rec['history'])} → {result['historyLength']} 条, base={base_len})")
+    finally:
+        budget_client.close()
+        settings_file.unlink(missing_ok=True)
     print("双向导入端到端实测 PASS")
     return 0
 
