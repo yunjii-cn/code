@@ -35,7 +35,7 @@ import { streamAgentThinking, cancelAgentStream, setToolApproval, approveToolCal
   importAcpSessionToDesktop, listDesktopSessions, loadDesktopSession,
   exportChatToAcp,
   saveWorkspaceCheckpoint, listWorkspaceCheckpoints, deleteWorkspaceCheckpoint,
-  previewFileMerge, applyFileMerge,
+  previewFileMerge, applyFileMerge, rollbackFileMerge,
   type StreamEvent, type ApprovalRule,
   type AcpSessionSummary, type AcpMessageView, type WorkspaceLease,
   type DesktopSessionSummary, type CheckpointInfo,
@@ -488,11 +488,25 @@ export default function ChatPanel() {
       const conflicts = report.entries.filter(
         (e) => e.status === "conflict" || e.status === "delete_vs_modify"
       ).length;
-      setBridgeNotice(`合并已应用（自动合并 ${auto} 个，冲突 ${conflicts} 个）`);
+      setBridgeNotice(
+        `合并已应用（自动合并 ${auto} 个，冲突 ${conflicts} 个）` +
+          (report.backupCheckpoint ? ` · 已自动备份 ${report.backupCheckpoint}，可随时回滚` : "")
+      );
     } catch (err) {
       setBridgeNotice(`应用合并失败：${err}`);
     }
   }, [mergeReport, resolutions, baseName, theirsName, showMergeReport, refreshCheckpoints]);
+
+  const handleRollbackMerge = useCallback(async (backupName: string) => {
+    try {
+      const restored = await rollbackFileMerge(backupName);
+      setBridgeNotice(`已从 ${backupName} 回滚 ${restored.length} 个文件`);
+      setMergeReport(null);
+      await refreshCheckpoints();
+    } catch (err) {
+      setBridgeNotice(`回滚失败：${err}`);
+    }
+  }, [refreshCheckpoints]);
 
   const handleReleaseLease = useCallback(async () => {
     try {
@@ -1198,8 +1212,23 @@ export default function ChatPanel() {
             )}
             {mergeReport && (
               <div className="border-t border-zinc-700 pt-1.5 space-y-1">
-                <div className="text-zinc-500">
-                  {mergeReport.applied ? "已应用" : "预览"} · {mergeReport.entries.length} 个文件
+                <div className="flex items-center gap-2 text-zinc-500">
+                  <span>
+                    {mergeReport.applied ? "已应用" : "预览"} · {mergeReport.entries.length} 个文件
+                  </span>
+                  {mergeReport.applied && mergeReport.backupCheckpoint && (
+                    <>
+                      <span className="flex-1" />
+                      <button
+                        type="button"
+                        onClick={() => void handleRollbackMerge(mergeReport.backupCheckpoint!)}
+                        className="text-amber-400 hover:text-amber-300 shrink-0"
+                        title="将受影响文件恢复到合并前状态"
+                      >
+                        回滚合并
+                      </button>
+                    </>
+                  )}
                 </div>
                 {mergeReport.entries
                   .filter((e) => e.status !== "identical")

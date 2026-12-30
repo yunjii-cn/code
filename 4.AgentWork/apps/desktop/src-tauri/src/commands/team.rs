@@ -1607,6 +1607,7 @@ fn prepare_agent_context(
         max_rounds: 8,
         max_tool_output_chars: 8000,
         session_db: Some(root.join(".aw").join("sessions").join("state.db")),
+        ..Default::default()
     };
     Ok((engine, std::sync::Arc::new(registry), config))
 }
@@ -2624,5 +2625,15 @@ pub async fn apply_file_merge(
             .map_err(|e| crate::AppError::Other(e.to_string()))?);
     }
     agent_team::merge_directories(&base, &ours, &theirs, &parsed, true)
+        .map_err(|e| crate::AppError::Other(e.to_string()))
+}
+
+/// 从合并自动备份回滚当前工作目录（仅回滚备份清单中的受影响路径）
+#[tauri::command]
+pub async fn rollback_file_merge(
+    backup_name: String,
+    state: tauri::State<'_, crate::AppState>,
+) -> AppResult<Vec<String>> {
+    agent_team::rollback_merge_backup(&aw_root(&state), &backup_name)
         .map_err(|e| crate::AppError::Other(e.to_string()))
 }

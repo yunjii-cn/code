@@ -3,7 +3,7 @@
 // 运行：cargo run -p agent-team --example file_merge_demo -- <root>
 // 在 <root> 构造 base / ours / theirs 三个版本与检查点，输出预览与应用的 JSON 报告。
 
-use agent_team::{merge_directories, save_checkpoint, MergeStrategy};
+use agent_team::{merge_directories, rollback_merge_backup, save_checkpoint, MergeStrategy};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -43,6 +43,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     resolutions.insert("conflict.txt".to_string(), MergeStrategy::Theirs);
     resolutions.insert("gone.txt".to_string(), MergeStrategy::Markers);
     let applied = merge_directories(&base, &ours, &theirs, &resolutions, true)?;
+    let merged_app = std::fs::read_to_string(Path::new(&ours).join("app.txt"))?;
+    let merged_conflict = std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?;
+    let merged_gone = std::fs::read_to_string(Path::new(&ours).join("gone.txt"))?;
+    let merged_new = std::fs::read_to_string(Path::new(&ours).join("theirs_only.txt"))?;
+
+    // 自动备份 + 回滚（P10c）
+    let backup = applied
+        .backup_checkpoint
+        .clone()
+        .ok_or("应用合并后缺少自动备份")?;
+    let restored = rollback_merge_backup(&ours, &backup)?;
 
     println!(
         "{}",
@@ -50,10 +61,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "checkpoints": [cp_base, cp_theirs],
             "preview": preview,
             "applied": applied,
-            "mergedApp": std::fs::read_to_string(Path::new(&ours).join("app.txt"))?,
-            "mergedConflict": std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?,
-            "mergedGone": std::fs::read_to_string(Path::new(&ours).join("gone.txt"))?,
-            "mergedNew": std::fs::read_to_string(Path::new(&ours).join("theirs_only.txt"))?,
+            "mergedApp": merged_app,
+            "mergedConflict": merged_conflict,
+            "mergedGone": merged_gone,
+            "mergedNew": merged_new,
+            "backup": backup,
+            "restored": restored,
+            "rolledApp": std::fs::read_to_string(Path::new(&ours).join("app.txt"))?,
+            "rolledConflict": std::fs::read_to_string(Path::new(&ours).join("conflict.txt"))?,
+            "rolledNewExists": Path::new(&ours).join("theirs_only.txt").exists(),
         })
     );
     Ok(())

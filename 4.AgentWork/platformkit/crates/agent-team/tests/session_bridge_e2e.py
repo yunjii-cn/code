@@ -134,6 +134,11 @@ def main():
         src = json.loads(src_file.read_text(encoding="utf-8"))
         assert src["owner"] == "dyt" and len(src["history"]) == 2
         print("[bridge] 原外部 ACP 会话文件保持不变")
+
+        assert info["reimportDeduplicated"] is True
+        assert info["reimportSameSqliteId"] is True
+        assert info["sqliteSessionCount"] == 1
+        print("[bridge] 重复导入幂等（复用派生会话、无堆积）PASS")
     finally:
         desktop.close()
         external.close()

@@ -37,6 +37,8 @@ pub struct ImportedSession {
     pub linked_acp_session_id: String,
     /// 导入后的完整历史（供前端直接渲染）
     pub messages: Vec<BridgeMessage>,
+    /// 是否复用了此前导入的关联会话（重复导入不会产生重复会话堆积）
+    pub deduplicated: bool,
 }
 
 /// 把一条 `LlmMessage` 转为 SQLite `TurnRecord`
@@ -144,7 +146,25 @@ pub fn import_acp_session(
         .map_err(|e| TeamError::Config(format!("读取 ACP 会话失败: {e}")))?
         .ok_or_else(|| TeamError::Config(format!("ACP 会话不存在: {acp_session_id}")))?;
 
-    let linked_id = AcpSessionStore::generate_id();
+    // 幂等：同一来源重复导入时复用既有派生会话，避免桌面端堆积重复会话与 ACP 文件
+    let source_tag = format!("source:{acp_session_id}");
+    let existing = session_store.list_recent(500)?.into_iter().find(|s| {
+        s.tags.iter().any(|t| t == "acp-import")
+            && s.tags.iter().any(|t| t == &source_tag)
+            && s.session_id.starts_with("acp:")
+    });
+    let reused = existing.as_ref().and_then(|s| {
+        let id = s.session_id.strip_prefix("acp:")?.to_string();
+        acp_store
+            .load(&id)
+            .ok()
+            .flatten()
+            .map(|rec| rec.owner == desktop_owner)
+            .unwrap_or(false)
+            .then_some(id)
+    });
+    let deduplicated = reused.is_some();
+    let linked_id = reused.unwrap_or_else(AcpSessionStore::generate_id);
     let mut derived =
         AcpSessionRecord::new(linked_id.clone(), cwd.to_path_buf(), desktop_owner.to_string());
     derived.history = source.history.clone();
@@ -156,6 +176,7 @@ pub fn import_acp_session(
         session_id: session.session_id,
         linked_acp_session_id: linked_id,
         messages: history_to_messages(&source.history),
+        deduplicated,
     })
 }
 
@@ -279,6 +300,37 @@ mod tests {
         let source_after = store.load("sess_external_1").unwrap().unwrap();
         assert_eq!(source_after.owner, "dyt");
         assert_eq!(source_after.history.len(), 2);
+        assert!(!imported.deduplicated);
+    }
+
+    #[test]
+    fn repeated_import_reuses_derived_session_and_refreshes_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp_dir = dir.path().join(".aw/acp-sessions");
+        let store = AcpSessionStore::open(&acp_dir).unwrap();
+        let mut src = AcpSessionRecord::new(
+            "sess_external_dup".to_string(),
+            dir.path().to_path_buf(),
+            "dyt".to_string(),
+        );
+        src.history.push(LlmMessage::user("第一轮"));
+        store.save(&src).unwrap();
+
+        let sqlite = sqlite_store();
+        let first = import_acp_session(&acp_dir, &sqlite, "sess_external_dup", dir.path(), "aw-desktop")
+            .unwrap();
+        src.history.push(LlmMessage::user("第二轮"));
+        store.save(&src).unwrap();
+        let second = import_acp_session(&acp_dir, &sqlite, "sess_external_dup", dir.path(), "aw-desktop")
+            .unwrap();
+
+        assert!(!first.deduplicated);
+        assert!(second.deduplicated);
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(first.linked_acp_session_id, second.linked_acp_session_id);
+        assert_eq!(sqlite.session_count().unwrap(), 1);
+        assert_eq!(sqlite.load(&second.session_id).unwrap().unwrap().turns.len(), 2);
+        assert_eq!(store.load(&second.linked_acp_session_id).unwrap().unwrap().history.len(), 2);
     }
 
     #[test]

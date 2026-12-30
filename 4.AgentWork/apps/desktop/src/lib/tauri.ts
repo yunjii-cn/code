@@ -833,6 +833,7 @@ export interface MergeReport {
   theirs: string;
   applied: boolean;
   entries: FileMergeEntry[];
+  backupCheckpoint?: string | null;
 }
 
 export async function saveWorkspaceCheckpoint(name: string): Promise<CheckpointInfo> {
@@ -864,6 +865,12 @@ export async function applyFileMerge(
     theirsName,
     resolutions,
   });
+}
+
+export async function rollbackFileMerge(
+  backupName: string
+): Promise<string[]> {
+  return invoke<string[]>("rollback_file_merge", { backupName });
 }
 
 /** 非流式调用 AgentLoop */

@@ -123,20 +123,21 @@ struct AcpSession {
 
 /// 裁剪历史消息：按 user 消息边界保留最近 max 条，避免切断 tool_calls ↔ tool 结果配对
 pub fn trim_history(messages: Vec<LlmMessage>, max: usize) -> Vec<LlmMessage> {
-    if max == 0 || messages.len() <= max {
-        return messages;
+    let clean = crate::context_budget::sanitize_history(&messages);
+    if max == 0 || clean.len() <= max {
+        return clean;
     }
-    let mut start = messages.len() - max;
-    while start < messages.len() && messages[start].role != "user" {
+    let mut start = clean.len() - max;
+    while start < clean.len() && clean[start].role != "user" {
         start += 1;
     }
-    if start >= messages.len() {
-        start = messages
+    if start >= clean.len() {
+        start = clean
             .iter()
             .rposition(|m| m.role == "user")
-            .unwrap_or(messages.len());
+            .unwrap_or(clean.len());
     }
-    messages[start..].to_vec()
+    clean[start..].to_vec()
 }
 
 /// ACP 协议运行时（常驻于进程，持有会话与审批通道）

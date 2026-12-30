@@ -52,6 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     )?;
 
+    // 4) 重复导入幂等验证（P10d）
+    let reimported = import_acp_session(&acp_dir, &sqlite, "sess_ext_bridge_e2e", &root, "aw-desktop")?;
+
     println!(
         "{}",
         serde_json::json!({
@@ -63,6 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "exportedAcpSessionId": exported.session_id,
             "exportedOwner": exported.owner,
             "exportedHistoryLen": exported.history.len(),
+            "reimportDeduplicated": reimported.deduplicated,
+            "reimportSameSqliteId": reimported.session_id == imported.session_id,
+            "sqliteSessionCount": sqlite.session_count()?,
         })
     );
     Ok(())

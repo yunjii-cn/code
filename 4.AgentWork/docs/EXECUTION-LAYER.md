@@ -220,3 +220,44 @@
 回归：`cargo test -p agent-team` **805+11+10**、`cargo test -p timeflow-ai` **78**、
 `npm run build`（含 `tsc`）、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 全通过；
 原有三个 ACP 端到端脚本回归通过。§12 两项剩余项已全部完成。
+
+## 13. P10：生产可靠性深度打磨（2026-12-30 续）
+
+围绕「长会话不炸窗口、坏工具不挂死、误合并可回滚、重复导入不堆积」四项生产风险加固。
+
+### P10a 上下文预算与历史协议治理
+
+- 新增 `context_budget.rs`：`sanitize_history` 修复 OpenAI 兼容端点要求的 `tool_calls ↔ tool` 严格配对
+  （去孤立 tool / 去重 id / 补齐缺失结果 / 丢弃未完成的工具调用组 / 空 `tool_calls` 归一为文本 assistant / 剥离重复 system），
+  `fit_history` 按字符预算与 `user` 轮次边界裁剪，最近一轮超预算时仅压缩 `tool` 输出与过长文本，
+  **绝不切断工具调用配对**。
+- `AgentLoopConfig` 新增 `max_history_chars`（默认 `24000`，env `AW_MAX_HISTORY_CHARS`，`0` 关闭裁剪），
+  每轮模型调用前治理，`AgentLoopResult.history_trimmed` 暴露是否裁剪；`acp::trim_history` 复用 `sanitize_history`，
+  ACP `session/load` 与桌面导入历史同享协议保护。适配本地 32K Qwen4 窗口。
+
+### P10b 工具执行与审批等待超时
+
+- `AgentLoopConfig` 新增 `tool_timeout_secs`（默认 `60`，env `AW_TOOL_TIMEOUT_SECS`）与
+  `approval_timeout_secs`（默认 `300`，env `AW_APPROVAL_TIMEOUT_SECS`），`0` 表示不限制。
+- 工具超时与审批无回传均**不终止会话**：统一产出 `ToolCallStatus::Failed` 并把失败原因回填给模型继续答复，
+  同时保持 tool 结果配对完整；审批超时语义为「自动拒绝」，与策略中心 Deny 路径一致。
+
+### P10c 合并应用自动备份与回滚
+
+- `merge_directories(apply=true)` 写 ours 前，自动为所有受影响路径生成精确备份检查点
+  `pre_merge_<ms>_<pid>`（`<root>/.aw/workspace-checkpoints/`），`CheckpointInfo.paths` 记录清单；
+  备份失败则不改动 ours。`MergeReport.backup_checkpoint` 返回备份名（DTO 统一 camelCase）。
+- 新增 `rollback_merge_backup`：恢复备份中保存的文件、删除备份时不存在的（合并新增）文件、不触碰清单外文件；
+  先全量读入再写，避免半回滚。
+- 桌面端新增 `rollback_file_merge` 命令与 ChatPanel「回滚合并」按钮，应用成功后提示备份名。
+
+### P10d 会话导入幂等
+
+- `import_acp_session` 按 `source:<源ID>` + `acp-import` 标签查找既有派生会话，
+  若关联 ACP 文件存在且 owner 匹配则复用 ID 并刷新历史，重复点击「导入对话」不再堆积重复会话与文件；
+  `ImportedSession.deduplicated` 标识是否复用。
+
+实测与回归：新增单测 9 项（上下文预算 4、AgentLoop 超时与预算 3、合并备份回滚 1、导入幂等 1），
+`file_merge_e2e.py` 与 `session_bridge_e2e.py` 扩展覆盖回滚与幂等；
+`cargo test -p agent-team` **814+11+10**、`timeflow-ai` **78**、
+`npm run build` / `npm run check`、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge` 与全部 E2E 通过。

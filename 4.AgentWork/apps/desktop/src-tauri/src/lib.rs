@@ -208,6 +208,7 @@ pub fn run() {
             commands::team::delete_workspace_checkpoint,
             commands::team::preview_file_merge,
             commands::team::apply_file_merge,
+            commands::team::rollback_file_merge,
             commands::team::agent_chat,
             commands::team::execute_project_task,
             commands::team::stream_task_progress,

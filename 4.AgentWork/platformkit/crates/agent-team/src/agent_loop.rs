@@ -7,6 +7,7 @@
 // 协调/判停/验收/L0 写权威仍归 TK/PM。
 
 use crate::approval::{ApprovalDecision, ApprovalRequest, ToolApprover};
+use crate::context_budget::{fit_history, DEFAULT_MAX_HISTORY_CHARS};
 use crate::error::{Result, TeamError};
 use crate::sessions::{SessionRecord, SessionStore, ToolCallTrace, TurnRecord};
 use crate::stream::{StreamEvent, ToolCallStatus};
@@ -34,8 +35,28 @@ pub struct AgentLoopConfig {
     pub max_rounds: usize,
     /// 单次工具输出最大字符数（防止撑爆上下文）
     pub max_tool_output_chars: usize,
+    /// 历史上下文字符预算（0=不裁剪；默认 24000，适配本地 32K 窗口）
+    pub max_history_chars: usize,
+    /// 单工具执行超时秒数（0=不限制；默认 60）
+    pub tool_timeout_secs: u64,
+    /// 工具审批等待超时秒数（0=不限制；默认 300，超时自动拒绝并回填模型）
+    pub approval_timeout_secs: u64,
     /// 会话 SQLite 路径（None 则只在内存返回）
     pub session_db: Option<PathBuf>,
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 impl Default for AgentLoopConfig {
@@ -47,6 +68,9 @@ impl Default for AgentLoopConfig {
             system_prompt: None,
             max_rounds: 8,
             max_tool_output_chars: 8000,
+            max_history_chars: env_usize("AW_MAX_HISTORY_CHARS", DEFAULT_MAX_HISTORY_CHARS),
+            tool_timeout_secs: env_u64("AW_TOOL_TIMEOUT_SECS", 60),
+            approval_timeout_secs: env_u64("AW_APPROVAL_TIMEOUT_SECS", 300),
             session_db: None,
         }
     }
@@ -71,6 +95,8 @@ pub struct AgentLoopResult {
     pub cancelled: bool,
     /// 本轮完整对话历史（含 system、预置历史、工具调用与结果，供常驻会话复用）
     pub messages: Vec<LlmMessage>,
+    /// 是否因上下文预算触发过历史裁剪 / 协议净化
+    pub history_trimmed: bool,
 }
 
 /// 中断令牌（ChatPanel 的「停止」按钮 → 中断后端 AgentLoop）
@@ -220,6 +246,7 @@ impl<'a> AgentLoop<'a> {
         let mut messages = vec![LlmMessage::system(self.system_prompt())];
         messages.extend(self.history.iter().cloned());
         messages.push(LlmMessage::user(prompt));
+        let mut history_trimmed = false;
         let mut session = SessionRecord::new(&self.config.workflow_id)
             .with_employee(&self.config.role_id)
             .with_title(prompt.chars().take(80).collect::<String>());
@@ -245,8 +272,15 @@ impl<'a> AgentLoop<'a> {
                 text
             });
 
+            // 每轮调用前按预算治理上下文：净化 tool_calls ↔ tool 配对并裁剪过旧轮次
+            let (fitted, trimmed) = fit_history(&messages[1..], self.config.max_history_chars);
+            history_trimmed |= trimmed;
+            let mut call_messages = Vec::with_capacity(fitted.len() + 1);
+            call_messages.push(messages[0].clone());
+            call_messages.extend(fitted);
+
             let response = tokio::select! {
-                res = self.engine.chat_stream_with_tools(messages.clone(), tool_defs.clone(), tx) => {
+                res = self.engine.chat_stream_with_tools(call_messages, tool_defs.clone(), tx) => {
                     match res {
                         Ok(resp) => resp,
                         Err(err) => {
@@ -318,6 +352,7 @@ impl<'a> AgentLoop<'a> {
                     params: parse_tool_params(&arguments),
                 };
                 let approval_id = format!("ap_{}_{}", self.config.workflow_id, all_traces.len() + 1);
+                let mut denial_note: Option<String> = None;
                 let decision = if let Some(approver) = &self.approver {
                     let approval_req = ApprovalRequest {
                         approval_id: approval_id.clone(),
@@ -333,8 +368,20 @@ impl<'a> AgentLoop<'a> {
                         tool_name: call.name.clone(),
                         arguments: arguments.clone(),
                     });
+                    let timeout_secs = self.config.approval_timeout_secs;
+                    let wait_approval = async move {
+                        if timeout_secs == 0 {
+                            std::future::pending::<()>().await;
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+                        }
+                    };
                     tokio::select! {
                         res = approver.approve(approval_req) => res?,
+                        _ = wait_approval => {
+                            denial_note = Some(format!("审批等待超时（{timeout_secs}s，已自动拒绝）"));
+                            ApprovalDecision::Deny
+                        }
                         _ = wait_cancel(&self.cancel) => {
                             self.emit(StreamEvent::ToolCall {
                                 workflow_id: self.config.workflow_id.clone(),
@@ -356,10 +403,12 @@ impl<'a> AgentLoop<'a> {
                 let t0 = Instant::now();
                 let output = if decision == ApprovalDecision::Deny {
                     let trace = ToolCallTrace::failed(&call.name).with_duration(0);
-                    let body = format!(
-                        "工具 '{}' 被用户拒绝执行（审批 {}），请改用其他方式或说明情况。",
-                        call.name, approval_id
-                    );
+                    let body = denial_note.unwrap_or_else(|| {
+                        format!(
+                            "工具 '{}' 被用户拒绝执行（审批 {}），请改用其他方式或说明情况。",
+                            call.name, approval_id
+                        )
+                    });
                     self.emit(StreamEvent::ToolCall {
                         workflow_id: self.config.workflow_id.clone(),
                         task_id: self.config.task_id.clone(),
@@ -367,15 +416,31 @@ impl<'a> AgentLoop<'a> {
                         tool_name: call.name.clone(),
                         arguments: arguments.clone(),
                         status: ToolCallStatus::Failed {
-                            error: "用户拒绝执行".to_string(),
+                            error: "用户拒绝执行或审批超时".to_string(),
                         },
                     });
                     turn = turn.with_tool_call(trace.clone());
                     all_traces.push(trace);
                     body
                 } else {
+                    let timeout_secs = self.config.tool_timeout_secs;
+                    let run_tool = async {
+                        if timeout_secs == 0 {
+                            self.tools.execute(request).await
+                        } else {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(timeout_secs),
+                                self.tools.execute(request),
+                            ).await {
+                                Ok(res) => res,
+                                Err(_) => Err(TeamError::Other(format!(
+                                    "工具执行超时（{timeout_secs}s）"
+                                ))),
+                            }
+                        }
+                    };
                     let result = tokio::select! {
-                        res = self.tools.execute(request) => res,
+                        res = run_tool => res,
                         _ = wait_cancel(&self.cancel) => {
                             self.emit(StreamEvent::ToolCall {
                                 workflow_id: self.config.workflow_id.clone(),
@@ -503,6 +568,7 @@ impl<'a> AgentLoop<'a> {
             elapsed_ms,
             cancelled,
             messages,
+            history_trimmed,
         })
     }
 }
@@ -839,5 +905,125 @@ mod tests {
         assert_eq!(result.rounds, 0);
         assert_eq!(result.content, "[已中断]");
         assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct SlowProvider;
+
+    #[async_trait]
+    impl crate::tool_provider::ToolProvider for SlowProvider {
+        fn name(&self) -> &str {
+            "file"
+        }
+        fn kind(&self) -> crate::tool_provider::ToolProviderKind {
+            crate::tool_provider::ToolProviderKind::File
+        }
+        async fn execute(&self, _request: crate::tool_provider::ToolRequest) -> Result<crate::tool_provider::ToolResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(crate::tool_provider::ToolResponse::success("late"))
+        }
+    }
+
+    struct SilentApprover;
+
+    #[async_trait]
+    impl ToolApprover for SilentApprover {
+        async fn approve(&self, _request: ApprovalRequest) -> Result<ApprovalDecision> {
+            std::future::pending::<()>().await;
+            Ok(ApprovalDecision::Deny)
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_tool_timeout_returns_error_and_continues() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SlowProvider));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let config = AgentLoopConfig {
+            tool_timeout_secs: 1,
+            ..Default::default()
+        };
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), config);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            loop_.run("读取 hello.txt"),
+        )
+        .await
+        .expect("慢工具不应挂起 AgentLoop")
+        .unwrap();
+
+        assert_eq!(result.content, "已读取文件内容");
+        assert_eq!(result.rounds, 2);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(!result.tool_calls[0].is_success());
+        assert!(result
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && m.content.contains("工具执行超时")));
+    }
+
+    #[tokio::test]
+    async fn agent_loop_approval_timeout_denies_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "should stay untouched").unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(FileToolProvider::new(dir.path())));
+        let engine = ScriptedEngine {
+            calls: AtomicUsize::new(0),
+        };
+        let config = AgentLoopConfig {
+            approval_timeout_secs: 1,
+            ..Default::default()
+        };
+        let loop_ = AgentLoop::new(&engine, Arc::new(registry), config)
+            .with_approver(Arc::new(SilentApprover));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            loop_.run("读取 hello.txt"),
+        )
+        .await
+        .expect("审批无回传不应挂起 AgentLoop")
+        .unwrap();
+
+        assert_eq!(result.content, "已读取文件内容");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].status, "failed");
+        assert!(result
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && m.content.contains("审批等待超时")));
+    }
+
+    #[tokio::test]
+    async fn agent_loop_budget_trims_before_model_call() {
+        let engine = RecordingEngine {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let history = (0..20)
+            .flat_map(|i| {
+                vec![
+                    LlmMessage::user(format!("问题{i}：{}", "甲".repeat(80))),
+                    LlmMessage {
+                        role: "assistant".to_string(),
+                        content: format!("答复{i}"),
+                        ..Default::default()
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        let config = AgentLoopConfig {
+            max_history_chars: 500,
+            ..Default::default()
+        };
+        let loop_ = AgentLoop::new(&engine, Arc::new(ToolRegistry::new()), config)
+            .with_history(history);
+        let result = loop_.run("新问题").await.unwrap();
+
+        assert!(result.history_trimmed);
+        let seen = engine.seen.lock().unwrap();
+        assert_eq!(seen[0].role, "system");
+        assert!(seen.len() < 20);
+        assert_eq!(seen.last().unwrap().content, "新问题");
     }
 }

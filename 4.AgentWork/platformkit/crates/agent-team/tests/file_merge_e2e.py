@@ -52,6 +52,14 @@ def main():
     assert ">>>>>>> theirs\n" in info["mergedGone"]
     assert info["mergedNew"] == "new\n"
     print("[merge] 策略应用（theirs / markers / 自动合并 / 新增）PASS")
+
+    assert applied["backupCheckpoint"].startswith("pre_merge_")
+    assert info["backup"] == applied["backupCheckpoint"]
+    assert set(info["restored"]) >= {"app.txt", "conflict.txt", "gone.txt", "theirs_only.txt"}
+    assert info["rolledApp"] == "L1\nl2\nl3\nl4\n"
+    assert info["rolledConflict"] == "ours\n"
+    assert info["rolledNewExists"] is False
+    print("[merge] 自动备份与回滚恢复 ours PASS")
     print("文件级 diff 合并端到端实测 PASS")
     return 0
 

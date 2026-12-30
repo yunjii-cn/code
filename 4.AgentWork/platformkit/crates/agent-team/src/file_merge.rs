@@ -65,6 +65,7 @@ pub enum MergeStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileMergeEntry {
     pub path: String,
     pub status: MergeStatus,
@@ -78,6 +79,7 @@ pub struct FileMergeEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MergeReport {
     pub base: String,
     pub ours: String,
@@ -85,6 +87,9 @@ pub struct MergeReport {
     /// 是否已实际写入 ours 目录
     pub applied: bool,
     pub entries: Vec<FileMergeEntry>,
+    /// apply=true 时自动生成的合并前备份检查点名（可用于回滚）
+    #[serde(default)]
+    pub backup_checkpoint: Option<String>,
 }
 
 impl MergeReport {
@@ -114,6 +119,9 @@ pub struct CheckpointInfo {
     pub name: String,
     pub created_at: String,
     pub file_count: usize,
+    /// 仅合并自动备份包含受影响路径清单；普通检查点为 None
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
 }
 
 /// 单个文件上限（与 WorkspaceSnapshot 对齐）
@@ -616,12 +624,36 @@ pub fn merge_directories(
         entries.push(entry);
     }
 
+    let mut report = MergeReport {
+        base: base.display().to_string(),
+        ours: ours.display().to_string(),
+        theirs: theirs.display().to_string(),
+        applied: apply,
+        entries,
+        backup_checkpoint: None,
+    };
+
     if apply {
-        for entry in &entries {
+        // 应用前先为所有受影响路径建立精确备份；备份失败则不改动 ours
+        let mut affected = Vec::new();
+        for entry in &report.entries {
             let target = ours.join(&entry.path);
             if !target.starts_with(ours) {
                 return Err(err(format!("合并目标越出 ours 目录: {}", entry.path)));
             }
+            let will_write = entry.content.is_some();
+            let will_delete = entry.content.is_none()
+                && entry.status == MergeStatus::AutoMerged
+                && target.exists();
+            if will_write || will_delete {
+                affected.push(entry.path.clone());
+            }
+        }
+        if !affected.is_empty() {
+            report.backup_checkpoint = Some(create_merge_backup(ours, &affected)?);
+        }
+        for entry in &report.entries {
+            let target = ours.join(&entry.path);
             match &entry.content {
                 Some(text) => write_atomic(&target, text)?,
                 None => {
@@ -635,13 +667,7 @@ pub fn merge_directories(
         }
     }
 
-    Ok(MergeReport {
-        base: base.display().to_string(),
-        ours: ours.display().to_string(),
-        theirs: theirs.display().to_string(),
-        applied: apply,
-        entries,
-    })
+    Ok(report)
 }
 
 // ===== 工作目录检查点 =====
@@ -684,6 +710,7 @@ pub fn save_checkpoint(root: &Path, name: &str) -> Result<CheckpointInfo> {
         name: name.to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
         file_count: snap.files.len(),
+        paths: None,
     };
     std::fs::create_dir_all(meta_dir(root))
         .map_err(|e| err(format!("创建检查点元数据目录失败: {e}")))?;
@@ -737,6 +764,108 @@ pub fn delete_checkpoint(root: &Path, name: &str) -> Result<bool> {
             .map_err(|e| err(format!("删除检查点元数据失败: {e}")))?;
     }
     Ok(existed)
+}
+
+/// 为合并应用建立精确备份：只保存受影响路径在 ours 中的合并前内容，
+/// 并记录路径清单（缺失路径表示合并后被新增，回滚时应删除）。
+pub fn create_merge_backup(root: &Path, affected: &[String]) -> Result<String> {
+    let mut name = format!(
+        "pre_merge_{}_{}",
+        chrono::Utc::now().timestamp_millis(),
+        std::process::id()
+    );
+    let mut seq = 1usize;
+    while checkpoint_root(root).join(&name).exists() || meta_file(root, &name).exists() {
+        name = format!(
+            "pre_merge_{}_{}_{}",
+            chrono::Utc::now().timestamp_millis(),
+            std::process::id(),
+            seq
+        );
+        seq += 1;
+    }
+    safe_checkpoint_name(&name)?;
+    let dir = checkpoint_root(root).join(&name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| err(format!("创建合并备份目录失败: {e}")))?;
+    let mut saved = 0usize;
+    for rel in affected {
+        safe_rel_key(rel)?;
+        let src = root.join(rel);
+        if !src.starts_with(root) {
+            return Err(err(format!("合并备份路径越出工作目录: {rel}")));
+        }
+        if src.is_file() {
+            let bytes = std::fs::read(&src)
+                .map_err(|e| err(format!("读取合并备份源文件失败 {rel}: {e}")))?;
+            let dst = dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| err(format!("创建合并备份子目录失败: {e}")))?;
+            }
+            std::fs::write(&dst, bytes)
+                .map_err(|e| err(format!("写入合并备份文件失败 {rel}: {e}")))?;
+            saved += 1;
+        }
+    }
+    let info = CheckpointInfo {
+        name: name.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        file_count: saved,
+        paths: Some(affected.to_vec()),
+    };
+    std::fs::create_dir_all(meta_dir(root))
+        .map_err(|e| err(format!("创建合并备份元数据目录失败: {e}")))?;
+    write_atomic(&meta_file(root, &name), &serde_json::to_string_pretty(&info)?)?;
+    Ok(name)
+}
+
+/// 从合并自动备份回滚 ours 目录：恢复备份中保存的文件，删除备份时不存在
+/// （即合并新增）的受影响文件；不影响备份清单之外的其他文件。
+pub fn rollback_merge_backup(root: &Path, name: &str) -> Result<Vec<String>> {
+    safe_checkpoint_name(name)?;
+    let backup_dir = checkpoint_path(root, name)?;
+    let meta = meta_file(root, name);
+    let text = std::fs::read_to_string(&meta)
+        .map_err(|e| err(format!("读取合并备份元数据失败: {e}")))?;
+    let info: CheckpointInfo =
+        serde_json::from_str(&text).map_err(|e| err(format!("解析合并备份元数据失败: {e}")))?;
+    let paths = info
+        .paths
+        .ok_or_else(|| err(format!("检查点 {name} 不是合并自动备份，不可回滚")))?;
+
+    // 先全部读入内存，避免中途失败留下半回滚状态
+    let mut plan = Vec::new();
+    for rel in &paths {
+        safe_rel_key(rel)?;
+        let target = root.join(rel);
+        if !target.starts_with(root) {
+            return Err(err(format!("回滚路径越出工作目录: {rel}")));
+        }
+        let src = backup_dir.join(rel);
+        let content = if src.is_file() {
+            Some(std::fs::read_to_string(&src).map_err(|e| err(format!("读取备份文件失败: {e}")))?)
+        } else {
+            None
+        };
+        plan.push((target, content, rel.clone()));
+    }
+    let mut restored = Vec::new();
+    for (target, content, rel) in plan {
+        match content {
+            Some(text) => {
+                write_atomic(&target, &text)?;
+            }
+            None => {
+                if target.exists() {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| err(format!("删除回滚文件失败: {e}")))?;
+                }
+            }
+        }
+        restored.push(rel);
+    }
+    Ok(restored)
 }
 
 #[cfg(test)]
@@ -856,5 +985,36 @@ mod tests {
         assert!(delete_checkpoint(tmp.path(), "baseline").unwrap());
         assert!(list_checkpoints(tmp.path()).unwrap().is_empty());
         assert!(save_checkpoint(tmp.path(), "../evil").is_err());
+        assert!(rollback_merge_backup(tmp.path(), "baseline").is_err());
+    }
+
+    #[test]
+    fn merge_apply_creates_backup_and_rollback_restores_ours() {
+        let (tmp, base, ours, theirs) = dirs();
+        std::fs::write(base.join("shared.txt"), "one\n").unwrap();
+        std::fs::write(theirs.join("shared.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(base.join("drop.txt"), "delete me\n").unwrap();
+        std::fs::write(theirs.join("added.txt"), "from theirs\n").unwrap();
+
+        std::fs::write(ours.join("shared.txt"), "one\n").unwrap();
+        std::fs::write(ours.join("drop.txt"), "delete me\n").unwrap();
+        std::fs::write(ours.join("untouched.txt"), "stay\n").unwrap();
+
+        let report = merge_directories(&base, &ours, &theirs, &BTreeMap::new(), true).unwrap();
+        assert!(report.applied);
+        let backup = report.backup_checkpoint.expect("应用合并应产生备份");
+        assert!(backup.starts_with("pre_merge_"));
+        assert_eq!(std::fs::read_to_string(ours.join("shared.txt")).unwrap(), "one\ntwo\n");
+        assert!(!ours.join("drop.txt").exists());
+        assert_eq!(std::fs::read_to_string(ours.join("added.txt")).unwrap(), "from theirs\n");
+
+        let restored = rollback_merge_backup(&ours, &backup).unwrap();
+        assert!(restored.contains(&"shared.txt".to_string()));
+        assert!(restored.contains(&"drop.txt".to_string()));
+        assert!(restored.contains(&"added.txt".to_string()));
+        assert_eq!(std::fs::read_to_string(ours.join("shared.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(ours.join("drop.txt")).unwrap(), "delete me\n");
+        assert!(!ours.join("added.txt").exists());
+        assert_eq!(std::fs::read_to_string(ours.join("untouched.txt")).unwrap(), "stay\n");
     }
 }
