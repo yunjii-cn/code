@@ -11,6 +11,7 @@ import {
   Sparkles,
   Sun,
   Moon,
+  ExternalLink,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme-store";
@@ -32,6 +33,11 @@ interface UmLoginResult {
 const OFFICIAL_LOGIN_URL =
   "https://vi.yunjii.cn/sl/login.php?next=" +
   encodeURIComponent("https://agentwork.yunjii.cn/");
+
+/** 是否为 UM OAuth 2.1 授权 URL（open.yunjii.cn/in 建档 → um.yunjii.cn 标准端点） */
+function isOAuthAuthorizeUrl(url?: string) {
+  return !!url && url.includes("/oauth/authorize");
+}
 
 // Tauri 2 没有直接的 window.open，保持对原生 openExternalUrl 的兼容
 async function openExternal(url: string) {
@@ -441,6 +447,10 @@ export default function Login() {
         const data = await startUmLogin();
         setLoginData(data);
         setStatus("waiting");
+        // OAuth 2.1：授权页在系统浏览器打开（UM 授权页内可扫码），回跳本机 127.0.0.1 回调
+        if (isOAuthAuthorizeUrl(data.login_url)) {
+          openExternal(data.login_url).catch(() => {});
+        }
       } catch (err) {
         setError(String(err));
       } finally {
@@ -457,6 +467,9 @@ export default function Login() {
       const data = await startUmLogin();
       setLoginData(data);
       setStatus("waiting");
+      if (isOAuthAuthorizeUrl(data.login_url)) {
+        openExternal(data.login_url).catch(() => {});
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -671,46 +684,62 @@ export default function Login() {
                     </p>
                   </div>
 
-                  {/* 二维码区域：200px 居中 */}
-                  <div className="relative w-[200px] h-[200px] mx-auto rounded-2xl bg-white p-0 mb-5 overflow-hidden animate-login-scan-line shadow-inner border border-slate-200/40">
-                    {!iframeLoaded && (
-                      <div className="absolute inset-0 z-10 flex items-center justify-center bg-white">
-                        <div className="flex flex-col items-center gap-2 text-zinc-500">
-                          <Loader2 className="w-8 h-8 text-brand-500 animate-spin" />
-                          <span className="text-xs">正在连接云集登录服务...</span>
+                  {/* 登录区：OAuth 2.1 由系统浏览器承载授权页；旧流程回退二维码 / iframe */}
+                  {isOAuthAuthorizeUrl(loginData?.login_url) ? (
+                    <div
+                      className={`w-[200px] h-[200px] mx-auto rounded-2xl mb-5 flex flex-col items-center justify-center gap-2 border ${
+                        isLight
+                          ? "bg-slate-50 border-slate-200 text-slate-600"
+                          : "bg-white/5 border-white/10 text-zinc-300"
+                      }`}
+                    >
+                      <ExternalLink className="w-7 h-7 text-brand-500" />
+                      <span className="text-xs font-medium">已在浏览器打开登录页</span>
+                      <span className="text-[10px] text-zinc-500 px-3 text-center">
+                        完成 UM 授权后自动返回
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="relative w-[200px] h-[200px] mx-auto rounded-2xl bg-white p-0 mb-5 overflow-hidden animate-login-scan-line shadow-inner border border-slate-200/40">
+                      {!iframeLoaded && (
+                        <div className="absolute inset-0 z-10 flex items-center justify-center bg-white">
+                          <div className="flex flex-col items-center gap-2 text-zinc-500">
+                            <Loader2 className="w-8 h-8 text-brand-500 animate-spin" />
+                            <span className="text-xs">正在连接云集登录服务...</span>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {loginData?.qr_image_url ? (
-                      <img
-                        src={loginData.qr_image_url}
-                        alt="UM login QR"
-                        className="w-full h-full object-contain"
-                        onLoad={() => {
-                          setIframeLoaded(true);
-                        }}
-                        onError={() => {
-                          console.warn("[Login] qr_image failed, fallback to iframe");
-                          setIframeLoaded(true);
-                        }}
-                      />
-                    ) : (
-                      <iframe
-                        src={OFFICIAL_LOGIN_URL}
-                        title="Yunji Login"
-                        className="w-full h-full border-0"
-                        onLoad={() => setIframeLoaded(true)}
-                        onError={() => {
-                          setIframeLoaded(true);
-                          setError(
-                            (prev) => prev ||
-                              "官方登录页加载失败，请检查网络或点击刷新重试"
-                          );
-                        }}
-                      />
-                    )}
-                  </div>
+                      {loginData?.qr_image_url ? (
+                        <img
+                          src={loginData.qr_image_url}
+                          alt="UM login QR"
+                          className="w-full h-full object-contain"
+                          onLoad={() => {
+                            setIframeLoaded(true);
+                          }}
+                          onError={() => {
+                            console.warn("[Login] qr_image failed, fallback to iframe");
+                            setIframeLoaded(true);
+                          }}
+                        />
+                      ) : (
+                        <iframe
+                          src={OFFICIAL_LOGIN_URL}
+                          title="Yunji Login"
+                          className="w-full h-full border-0"
+                          onLoad={() => setIframeLoaded(true)}
+                          onError={() => {
+                            setIframeLoaded(true);
+                            setError(
+                              (prev) => prev ||
+                                "官方登录页加载失败，请检查网络或点击刷新重试"
+                            );
+                          }}
+                        />
+                      )}
+                    </div>
+                  )}
 
                   {error && (
                     <div className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-500 text-center">
@@ -733,7 +762,7 @@ export default function Login() {
                       </button>
 
                       <button
-                        onClick={() => openExternal(OFFICIAL_LOGIN_URL)}
+                        onClick={() => openExternal(loginData?.login_url || OFFICIAL_LOGIN_URL)}
                         className={`mt-2 w-full flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-[10px] transition-colors ${
                           isLight
                             ? "bg-slate-50 hover:bg-slate-100 text-slate-500"

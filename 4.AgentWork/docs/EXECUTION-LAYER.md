@@ -378,3 +378,34 @@ AW 作为云集启动器的本地模块被拉起，直接继承启动器的 UM S
 - `verify_desktop_runtime.py` 复跑 **14/14 PASS**，`desktop-startup.json` 含 `um: null`（未登录态）、
   `consoleErrors: []`，配置与 exe 已还原。
 - 未覆盖：真实 UM 回跳登录（需 UM 侧回跳白名单与真实账号）。
+
+## 17. UM 对接统一走 open.yunjii.cn/in（OAuth 2.1 + OIDC，2026-12-31 续）
+
+### 结论
+
+UM 登录对接统一收敛到云集开放平台 `https://open.yunjii.cn/in` 自助建档（填应用名自动落地
+UM OAuth 客户端，拿 `appid`/`appkey`），协议采用官方标准 **OAuth 2.1 + OIDC（Authorization Code +
+PKCE S256）**，Issuer `https://um.yunjii.cn`，端点来自
+`https://open.yunjii.cn/.well-known/openid-configuration`。
+
+### 改动落点
+
+- **启动器侧**（仓 `E:/软件开发/云集启动器`）：`um_sso.rs` 新增 `UmOAuthConfig`、pending state 存储、
+  PKCE S256（无依赖 SHA-256/base64url）、`build_authorize_url`、`exchange_code`、`fetch_userinfo`、
+  `refresh_session_with`、`revoke_token`，`LauncherUser` 增 `refresh_token`；`sso_http.rs` 的 `/login`
+  302 到标准授权端点、`/um-callback` 优先 `code+state`（保留 `yunji_user` 兼容）、`/auth/me` 过期自动续期、
+  `/logout` 尽力撤销；新增 `docs/um-oauth-open-platform.md`。
+- **AW 侧**：`apps/desktop/src-tauri/src/commands/auth.rs` 独立登录从旧版 `connect.php` 迁到同一套
+  OAuth 2.1 + PKCE（本地随机端口回调 + state 校验 + token 交换 + userinfo），`get_um_user_info` 改走
+  userinfo 端点；`Login.tsx` 识别授权 URL 自动用系统浏览器打开并显示「已在浏览器打开登录页」，
+  不再展示本地二维码/iframe；`UmLoginStartResult` 旧字段保留空串兼容。
+
+### 回归与交付
+
+- 启动器 `cargo test --lib`：**225 passed**（新增 PKCE RFC 7636 向量、授权 URL 参数、state 单次/过期、
+  token/userinfo 解析、本地 mock OAuth 服务真实 HTTP 交换与 refresh 轮换、`/login` 302 + 伪造 state 400）；
+  `yunjii-launcher-cli` 与 `yunjii-launcher` Tauri `cargo check` 通过。
+- AW：`cargo test -p aw-desktop --lib` **12 passed**（新增 PKCE 向量、授权 URL、verifier 合规）；
+  `npm run build` + `tsc --noEmit` 通过；`verify_desktop_runtime.py` **14/14 PASS**。
+- 未覆盖：真实账号下的 UM 授权回跳（需在 `open.yunjii.cn/in` 创建应用并把 `127.0.0.1` 加入
+  控制台域名白名单，本机无该凭据；以 mock OAuth 服务验证协议链路）。

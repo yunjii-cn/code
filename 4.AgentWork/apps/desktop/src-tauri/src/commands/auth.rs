@@ -1,30 +1,44 @@
-// 用户认证命令（UM 统一身份系统）
-// 流程：启动本地回调服务器 -> 获取 UM 登录二维码/URL -> 用户扫码 -> UM 回调本地服务器 -> 换取用户信息
+// 用户认证命令（UM 统一身份系统 · OAuth 2.1 + OIDC）
+//
+// 对接入口：云集开放平台 https://open.yunjii.cn/in 一键建档（自动落地 UM OAuth 客户端，
+// 拿到 appid/appkey），在控制台把本机回调域名 127.0.0.1 加入应用白名单。
+// 标准端点（OIDC Discovery: https://open.yunjii.cn/.well-known/openid-configuration）：
+//   authorize https://um.yunjii.cn/php/oauth/authorize.php
+//   token     https://um.yunjii.cn/php/oauth/token.php
+//   userinfo  https://um.yunjii.cn/php/oauth/userinfo.php
+//
+// 流程（Authorization Code + PKCE S256）：
+// 1. 启动本地 127.0.0.1 回调服务器（随机端口）；
+// 2. 生成 state + code_verifier，拼授权 URL，返回给前端在系统浏览器打开（UM 授权页可扫码）；
+// 3. UM 回跳 /callback?code=&state= → 校验 state → 用 code + code_verifier 换 token → userinfo；
+// 4. 发 um:login-success 事件，前端落用户态。
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use tauri::Emitter;
 
 use crate::AppResult;
 
-// 直接调用 UM 官方 API 域名，不经过 sl.yunjii.cn 反代
-const UM_CONNECT_URL: &str = "https://um.yunjii.cn/php/connect.php";
-const UM_USER_INFO_URL: &str = "https://um.yunjii.cn/php/check_token.php";
+const UM_AUTHORIZE_URL_DEFAULT: &str = "https://um.yunjii.cn/php/oauth/authorize.php";
+const UM_TOKEN_URL_DEFAULT: &str = "https://um.yunjii.cn/php/oauth/token.php";
+const UM_USERINFO_URL_DEFAULT: &str = "https://um.yunjii.cn/php/oauth/userinfo.php";
+const UM_SCOPE_DEFAULT: &str = "openid profile";
 
-/// UM 登录二维码/URL 响应
+/// UM 登录启动结果（前端拿 login_url 在系统浏览器打开）
 #[derive(Serialize, Clone)]
 pub struct UmLoginStartResult {
-    /// 登录会话 ID（用于前端轮询或事件匹配）
+    /// 登录会话 ID
     pub session_id: String,
-    /// 完整登录 URL（微信内打开）
+    /// 完整授权 URL（系统浏览器打开，UM 授权页内可扫码/登录）
     pub login_url: String,
-    /// PC 端二维码 URL（UM 接口返回的原始字符串，可能是 jump 链接或图片直链）
+    /// 兼容旧字段：OAuth 2.1 流程不再下发第三方二维码，保留为空串
     pub qrcode_url: String,
-    /// 二维码图片直链（构造自 qrcode 中的 state，便于 <img> 直接渲染）
+    /// 兼容旧字段：OAuth 2.1 流程由浏览器直接承载授权页，保留为空串
     pub qr_image_url: String,
     /// 本地回调地址
     pub redirect_uri: String,
-    /// UM oauth_code（用于 callback 校验）
+    /// 兼容旧字段：原 oauth_code，OAuth 2.1 流程留空
     pub oauth_code: String,
 }
 
@@ -51,17 +65,25 @@ pub struct UmLoginSession {
     pub shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-/// 启动 UM 登录流程
-/// 启动本地 HTTP 回调服务器，调用 UM login API 返回二维码/URL
+/// 启动 UM 登录流程（OAuth 2.1 授权码 + PKCE S256）
 #[tauri::command]
 pub async fn start_um_login(
     state: tauri::State<'_, crate::AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<UmLoginStartResult> {
-    let appid = read_required_env(&["UM_APPID", "um_appid"], "UM_APPID")?;
-    let appkey = read_required_env(&["UM_APPKEY", "um_appkey"], "UM_APPKEY")?;
+    let client_id = read_required_env(&["UM_CLIENT_ID", "UM_APPID", "um_appid"], "UM_APPID")?;
+    let client_secret =
+        read_required_env(&["UM_CLIENT_SECRET", "UM_APPKEY", "um_appkey"], "UM_APPKEY")?;
+
+    let authorize_url = env_or(&["UM_AUTHORIZE_URL"], UM_AUTHORIZE_URL_DEFAULT);
+    let token_url = env_or(&["UM_TOKEN_URL"], UM_TOKEN_URL_DEFAULT);
+    let userinfo_url = env_or(&["UM_USERINFO_URL"], UM_USERINFO_URL_DEFAULT);
+    let scope = env_or(&["UM_SCOPE"], UM_SCOPE_DEFAULT);
 
     let session_id = uuid::Uuid::new_v4().to_string();
+    let oauth_state = uuid::Uuid::new_v4().to_string();
+    let code_verifier = generate_code_verifier();
+    let code_challenge = pkce_s256(&code_verifier);
 
     // 启动本地 HTTP 回调服务器
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -71,20 +93,22 @@ pub async fn start_um_login(
         .map_err(|e| crate::AppError::Other(format!("获取本地地址失败: {e}")))?;
     let redirect_uri = format!("http://127.0.0.1:{}/callback", addr.port());
 
-    let appid_clone = appid.clone();
-    let appkey_clone = appkey.clone();
-    let session_id_clone = session_id.clone();
-    let app_handle = app.clone();
+    let callback_state = CallbackState {
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        redirect_uri: redirect_uri.clone(),
+        token_url: token_url.clone(),
+        userinfo_url: userinfo_url.clone(),
+        expected_state: oauth_state.clone(),
+        code_verifier: code_verifier.clone(),
+        session_id: session_id.clone(),
+        app_handle: app.clone(),
+    };
 
     let server_handle = tokio::spawn(async move {
         let app = axum::Router::new()
             .route("/callback", axum::routing::get(handle_um_callback))
-            .layer(axum::Extension(CallbackState {
-                appid: appid_clone,
-                appkey: appkey_clone,
-                session_id: session_id_clone,
-                app_handle,
-            }));
+            .layer(axum::Extension(callback_state));
 
         let server = axum::serve(listener, app);
         let server = server.with_graceful_shutdown(async {
@@ -108,156 +132,94 @@ pub async fn start_um_login(
         session.shutdown_tx = Some(tx);
     }
 
-    // 调用 UM login API 获取二维码/URL
-    let client = reqwest::Client::new();
-    let res = client
-        .get(UM_CONNECT_URL)
-        .query(&[
-            ("act", "login"),
-            ("appid", &appid),
-            ("appkey", &appkey),
-            ("type", "wx"),
-            ("redirect_uri", &redirect_uri),
-            ("state", &session_id),
-        ])
-        .send()
-        .await
-        .map_err(|e| crate::AppError::Other(format!("请求 UM 登录接口失败: {e}")))?;
-
-    let json: serde_json::Value = res.json().await
-        .map_err(|e| crate::AppError::Other(format!("解析 UM 登录响应失败: {e}")))?;
-
-    if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        let msg = json
-            .get("msg")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UM 登录接口返回错误");
-        return Err(crate::AppError::Other(msg.to_string()));
-    }
-
-    let data_block = json.get("data").cloned().unwrap_or(json.clone());
-
-    let login_url = pick_string(&data_block, &["login_url", "loginUrl", "url", "scan_url"])
-        .or_else(|| pick_string(&json, &["login_url", "loginUrl", "url"]))
-        .unwrap_or_default();
-
-    let qrcode_url = pick_string(
-        &data_block,
-        &[
-            "qrcode",
-            "qrcode_url",
-            "qrcodeUrl",
-            "qr_url",
-            "qrUrl",
-            "qr_img",
-            "qrImg",
-            "qrcode_img",
-            "qrcodeImg",
-            "img",
-        ],
-    )
-    .or_else(|| {
-        pick_string(
-            &json,
-            &[
-                "qrcode",
-                "qrcode_url",
-                "qrcodeUrl",
-                "qr_url",
-                "qrUrl",
-                "qr_img",
-                "qrImg",
-                "qrcode_img",
-                "qrcodeImg",
-            ],
-        )
-    })
-    .unwrap_or_default();
-
-    let qrcode_url = if qrcode_url.is_empty() {
-        String::new()
-    } else if qrcode_url.starts_with("http://") || qrcode_url.starts_with("https://") {
-        qrcode_url
-    } else if qrcode_url.starts_with("//") {
-        format!("https:{}", qrcode_url)
-    } else if qrcode_url.starts_with('/') {
-        format!("https://sl.yunjii.cn{}", qrcode_url)
-    } else {
-        qrcode_url
-    };
-
-    if qrcode_url.is_empty() {
-        tracing::warn!(
-            "UM 登录接口未返回二维码字段，原始响应: {}",
-            serde_json::to_string(&json).unwrap_or_default()
-        );
-    }
-
-    // 把 qrcode_url 生成二维码 PNG base64 data URI，前端 <img> 直接渲染
-    let qr_source = if !qrcode_url.is_empty() { &qrcode_url } else { &login_url };
-    let qr_image_url = generate_qr_data_uri(qr_source);
-
-    let oauth_code = json
-        .get("oauth_code")
-        .and_then(|v| v.as_str())
-        .or_else(|| data_block.get("oauth_code").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
+    // 构造标准 OAuth 2.1 授权 URL（含 PKCE S256 与 state）
+    let login_url = build_authorize_url(
+        &authorize_url,
+        &client_id,
+        &redirect_uri,
+        &oauth_state,
+        &scope,
+        &code_challenge,
+    );
 
     Ok(UmLoginStartResult {
         session_id,
         login_url,
-        qrcode_url,
-        qr_image_url,
+        qrcode_url: String::new(),
+        qr_image_url: String::new(),
         redirect_uri,
-        oauth_code,
+        oauth_code: String::new(),
     })
 }
 
-/// 把 URL 生成二维码 PNG base64 data URI，供前端 <img> 直接渲染
-fn generate_qr_data_uri(url: &str) -> String {
-    if url.is_empty() {
-        return String::new();
-    }
-    let code = match qrcode::QrCode::new(url.as_bytes()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("生成二维码失败: {}", e);
-            return String::new();
-        }
-    };
-    let img = code
-        .render::<image::Luma<u8>>()
-        .min_dimensions(256, 256)
-        .build();
-    let mut buf = Vec::new();
-    if image::DynamicImage::ImageLuma8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .is_err()
-    {
-        tracing::warn!("二维码 PNG 编码失败");
-        return String::new();
-    }
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-    format!("data:image/png;base64,{}", b64)
-}
-
-fn pick_string(json: &serde_json::Value, keys: &[&str]) -> Option<String> {
+fn env_or(keys: &[&str], default: &str) -> String {
     for k in keys {
-        if let Some(v) = json.get(*k).and_then(|x| x.as_str()) {
-            if !v.is_empty() {
-                return Some(v.to_string());
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
             }
         }
     }
-    None
+    default.to_string()
+}
+
+/// 生成 PKCE code_verifier（64 位 hex，满足 RFC 7636 43–128 字符 unreserved 要求）。
+fn generate_code_verifier() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// PKCE S256：`BASE64URL-NOPAD(SHA256(verifier))`
+fn pkce_s256(verifier: &str) -> String {
+    use base64::Engine;
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn build_authorize_url(
+    authorize_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    scope: &str,
+    code_challenge: &str,
+) -> String {
+    let sep = if authorize_url.contains('?') { '&' } else { '?' };
+    format!(
+        "{base}{sep}response_type=code&client_id={cid}&redirect_uri={redir}&state={state}&scope={scope}&code_challenge={chal}&code_challenge_method=S256",
+        base = authorize_url,
+        cid = url_encode(client_id),
+        redir = url_encode(redirect_uri),
+        state = url_encode(state),
+        scope = url_encode(scope),
+        chal = url_encode(code_challenge),
+    )
 }
 
 #[derive(Clone)]
 struct CallbackState {
-    appid: String,
-    appkey: String,
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+    token_url: String,
+    userinfo_url: String,
+    expected_state: String,
+    code_verifier: String,
     session_id: String,
     app_handle: tauri::AppHandle,
 }
@@ -266,120 +228,189 @@ async fn handle_um_callback(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     axum::Extension(state): axum::Extension<CallbackState>,
 ) -> impl axum::response::IntoResponse {
+    if let Some(err) = params.get("error").filter(|s| !s.is_empty()) {
+        let desc = params.get("error_description").cloned().unwrap_or_default();
+        let msg = format!("UM 授权失败: {err} {desc}");
+        let _ = state.app_handle.emit("um:login-failed", msg.clone());
+        return (axum::http::StatusCode::BAD_REQUEST, msg);
+    }
+
     let code = params.get("code").cloned().unwrap_or_default();
     let recv_state = params.get("state").cloned().unwrap_or_default();
 
     if code.is_empty() {
+        let _ = state.app_handle.emit("um:login-failed", "回调缺少 code");
         return (
             axum::http::StatusCode::BAD_REQUEST,
             "Missing code parameter".to_string(),
         );
     }
+    if recv_state != state.expected_state {
+        let _ = state
+            .app_handle
+            .emit("um:login-failed", "state 校验失败（可能为 CSRF 或会话已刷新）");
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "Invalid state parameter".to_string(),
+        );
+    }
 
-    // 用 code 换取用户信息
     let client = reqwest::Client::new();
-    let res = client
-        .get(UM_CONNECT_URL)
-        .query(&[
-            ("act", "callback"),
-            ("appid", &state.appid),
-            ("appkey", &state.appkey),
-            ("code", &code),
+    let token_res = client
+        .post(&state.token_url)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", state.client_id.as_str()),
+            ("client_secret", state.client_secret.as_str()),
+            ("redirect_uri", state.redirect_uri.as_str()),
+            ("code_verifier", state.code_verifier.as_str()),
         ])
         .send()
         .await;
 
-    match res {
+    let token_json: serde_json::Value = match token_res {
         Ok(resp) => match resp.json::<serde_json::Value>().await {
-            Ok(json) => {
-                if json.get("code").and_then(|v| v.as_i64()) == Some(0) {
-                    let user = parse_um_user(&json);
-                    let _ = state
-                        .app_handle
-                        .emit("um:login-success", serde_json::json!({
-                            "session_id": state.session_id,
-                            "state": recv_state,
-                            "user": user,
-                        }));
-                    (
-                        axum::http::StatusCode::OK,
-                        "登录成功，请返回应用".to_string(),
-                    )
-                } else {
-                    let msg = json
-                        .get("msg")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("登录失败")
-                        .to_string();
-                    let _ = state.app_handle.emit("um:login-failed", msg.clone());
-                    (axum::http::StatusCode::OK, msg)
-                }
-            }
+            Ok(j) => j,
             Err(e) => {
                 let _ = state
                     .app_handle
-                    .emit("um:login-failed", format!("解析响应失败: {e}"));
-                (
+                    .emit("um:login-failed", format!("解析 token 响应失败: {e}"));
+                return (
                     axum::http::StatusCode::OK,
-                    format!("解析响应失败: {e}"),
-                )
+                    format!("解析 token 响应失败: {e}"),
+                );
             }
         },
         Err(e) => {
             let _ = state
                 .app_handle
                 .emit("um:login-failed", format!("网络错误: {e}"));
-            (axum::http::StatusCode::OK, format!("网络错误: {e}"))
+            return (axum::http::StatusCode::OK, format!("网络错误: {e}"));
+        }
+    };
+
+    if token_json.get("code").and_then(|v| v.as_i64()) != Some(0) {
+        let msg = token_json
+            .get("msg")
+            .or_else(|| token_json.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("token 端点返回错误")
+            .to_string();
+        let _ = state.app_handle.emit("um:login-failed", msg.clone());
+        return (axum::http::StatusCode::OK, msg);
+    }
+
+    let access_token = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if access_token.is_empty() {
+        let _ = state
+            .app_handle
+            .emit("um:login-failed", "token 响应缺少 access_token");
+        return (
+            axum::http::StatusCode::OK,
+            "token 响应缺少 access_token".to_string(),
+        );
+    }
+
+    // token 响应里的 user 字段 + userinfo OIDC claims 合并（user 非空优先）
+    let token_user = token_json.get("user").cloned().unwrap_or(serde_json::Value::Null);
+    let claims = fetch_userinfo(&client, &state.userinfo_url, &access_token).await;
+
+    let pick = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(v) = token_user.get(*k).and_then(|x| x.as_str()) {
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        for k in keys {
+            if let Some(v) = claims.get(*k).and_then(|x| x.as_str()) {
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let user = UmUserInfo {
+        social_uid: pick(&["openid", "sub", "social_uid"]),
+        user_id: token_user
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .or_else(|| claims.get("user_id").and_then(|v| v.as_u64())),
+        nickname: pick(&["nickname", "name", "preferred_username"]),
+        faceimg: pick(&["avatar", "picture", "faceimg"]),
+        avatar: pick(&["avatar", "picture"]),
+        gender: pick(&["gender"]),
+        location: pick(&["location"]),
+        access_token: Some(access_token.clone()),
+        token: Some(access_token),
+    };
+
+    let _ = state.app_handle.emit("um:login-success", serde_json::json!({
+        "session_id": state.session_id,
+        "state": recv_state,
+        "user": user,
+    }));
+    (axum::http::StatusCode::OK, "登录成功，请返回应用".to_string())
+}
+
+/// 调 userinfo 端点（Bearer），失败返回空对象（退回 token.user 字段）。
+async fn fetch_userinfo(client: &reqwest::Client, url: &str, access_token: &str) -> serde_json::Value {
+    let res = client
+        .get(url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Accept", "application/json")
+        .send()
+        .await;
+    match res {
+        Ok(resp) => resp.json::<serde_json::Value>().await.unwrap_or(serde_json::Value::Null),
+        Err(e) => {
+            tracing::warn!("拉取 UM userinfo 失败: {}", e);
+            serde_json::Value::Null
         }
     }
 }
 
-fn parse_um_user(json: &serde_json::Value) -> UmUserInfo {
-    UmUserInfo {
-        social_uid: json.get("social_uid").and_then(|v| v.as_str()).map(String::from),
-        user_id: json.get("user_id").and_then(|v| v.as_u64()),
-        nickname: json.get("nickname").and_then(|v| v.as_str()).map(String::from),
-        faceimg: json.get("faceimg").and_then(|v| v.as_str()).map(String::from),
-        avatar: json.get("avatar").and_then(|v| v.as_str()).map(String::from),
-        gender: json.get("gender").and_then(|v| v.as_str()).map(String::from),
-        location: json.get("location").and_then(|v| v.as_str()).map(String::from),
-        access_token: json.get("access_token").and_then(|v| v.as_str()).map(String::from),
-        token: json.get("token").and_then(|v| v.as_str()).map(String::from),
-    }
-}
-
-/// 用 token 获取 UM 用户信息
+/// 用 token 获取 UM 用户信息（OIDC userinfo 端点）
 #[tauri::command]
 pub async fn get_um_user_info(token: String) -> AppResult<UmUserInfo> {
+    let userinfo_url = env_or(&["UM_USERINFO_URL"], UM_USERINFO_URL_DEFAULT);
     let client = reqwest::Client::new();
     let res = client
-        .post(UM_USER_INFO_URL)
-        .query(&[("act", "get")])
+        .get(&userinfo_url)
         .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json")
         .send()
         .await
         .map_err(|e| crate::AppError::Other(format!("请求 UM 用户信息失败: {e}")))?;
 
-    let json: serde_json::Value = res.json().await
-        .map_err(|e| crate::AppError::Other(format!("解析 UM 用户信息失败: {e}")))?;
-
-    if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        let msg = json
-            .get("msg")
-            .and_then(|v| v.as_str())
-            .unwrap_or("获取用户信息失败");
-        return Err(crate::AppError::Other(msg.to_string()));
+    if !res.status().is_success() {
+        return Err(crate::AppError::Other(format!(
+            "UM 用户信息接口返回 HTTP {}",
+            res.status()
+        )));
     }
+    let data: serde_json::Value = res.json().await
+        .map_err(|e| crate::AppError::Other(format!("解析 UM 用户信息失败: {e}")))?;
+    let data = data.get("data").cloned().unwrap_or(data);
 
-    let data = json.get("data").cloned().unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| data.get(k).and_then(|v| v.as_str()).map(String::from);
     Ok(UmUserInfo {
-        social_uid: data.get("openid").and_then(|v| v.as_str()).map(String::from),
-        user_id: data.get("id").and_then(|v| v.as_u64()),
-        nickname: data.get("nickname").and_then(|v| v.as_str()).map(String::from),
-        faceimg: data.get("avatar").and_then(|v| v.as_str()).map(String::from),
-        avatar: data.get("avatar").and_then(|v| v.as_str()).map(String::from),
-        gender: data.get("gender").and_then(|v| v.as_str()).map(String::from),
-        location: data.get("location").and_then(|v| v.as_str()).map(String::from),
+        social_uid: s("sub").or_else(|| s("openid")).or_else(|| s("social_uid")),
+        user_id: data.get("user_id").and_then(|v| v.as_u64()),
+        nickname: s("nickname").or_else(|| s("name")),
+        faceimg: s("picture").or_else(|| s("avatar")),
+        avatar: s("picture").or_else(|| s("avatar")),
+        gender: s("gender"),
+        location: s("location"),
         access_token: Some(token.clone()),
         token: Some(token),
     })
@@ -414,7 +445,7 @@ fn read_required_env(names: &[&str], label: &str) -> Result<String, crate::AppEr
         }
     }
     Err(crate::AppError::Other(format!(
-        "缺少 UM 凭据：环境变量 {label} 未设置或为空。已移除内置默认值，请通过启动脚本或系统环境变量注入后再登录"
+        "缺少 UM 凭据：环境变量 {label} 未设置或为空。请到 https://open.yunjii.cn/in 创建应用获取 appid/appkey，并通过启动脚本或系统环境变量注入后再登录"
     )))
 }
 
@@ -447,5 +478,43 @@ mod tests {
         let got = read_required_env(&names, "UM_APPKEY");
         std::env::remove_var(names[0]);
         assert_eq!(got.expect("变量已设置时应成功"), "dummy-value");
+    }
+
+    /// PKCE S256 对齐 RFC 7636 附录 B 官方向量
+    #[test]
+    fn pkce_s256_matches_rfc7636_vector() {
+        assert_eq!(
+            pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    /// 授权 URL 必须带齐 OAuth 2.1 + PKCE 参数，且 redirect_uri 被正确转义
+    #[test]
+    fn authorize_url_has_required_oauth_params() {
+        let url = build_authorize_url(
+            UM_AUTHORIZE_URL_DEFAULT,
+            "app_1",
+            "http://127.0.0.1:4567/callback",
+            "st_1",
+            "openid profile",
+            "chal_1",
+        );
+        assert!(url.starts_with("https://um.yunjii.cn/php/oauth/authorize.php?"), "{url}");
+        assert!(url.contains("response_type=code"), "{url}");
+        assert!(url.contains("client_id=app_1"), "{url}");
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A4567%2Fcallback"), "{url}");
+        assert!(url.contains("state=st_1"), "{url}");
+        assert!(url.contains("scope=openid%20profile"), "{url}");
+        assert!(url.contains("code_challenge=chal_1"), "{url}");
+        assert!(url.contains("code_challenge_method=S256"), "{url}");
+    }
+
+    /// 生成的 verifier 满足 RFC 7636 长度与字符集要求
+    #[test]
+    fn generated_verifier_is_rfc7636_compliant() {
+        let v = generate_code_verifier();
+        assert!(v.len() >= 43 && v.len() <= 128, "len={}", v.len());
+        assert!(v.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)));
     }
 }

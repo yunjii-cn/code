@@ -11,8 +11,8 @@ AW 不再要求用户二次扫码登录：由云集启动器统一持有 UM SSO 
 **「启动器注入的 `MAYHUB_UM_*` 环境变量 > 本机 `<root>/.launcher-user.json` 会话文件」**
 解析身份与凭据；前端与启动诊断只能拿到脱敏视图，token 原文不越出后端进程。
 
-AW 既有的 `commands/auth.rs` 独立二维码登录（`UM_APPID` / `UM_APPKEY`）保留作为**独立运行兜底**，
-不删除、不改变既有行为。
+AW 既有的 `commands/auth.rs` 独立登录已从旧版 `connect.php` 迁到同一套 **OAuth 2.1 + OIDC**
+（见 §5），保留作为**独立运行兜底**；对接入口统一走云集开放平台 `https://open.yunjii.cn/in`。
 
 ---
 
@@ -64,7 +64,40 @@ UM 登录页 ──302 redirect_uri──> 启动器 127.0.0.1:8787/um-callback?
 - **有效性校验**：`openid` 与 `token` 均非空，且 `expires_at` 未过期；过期、坏 JSON、缺文件一律返回 `None`，不阻断 AW 启动。
 - **来源可观测**：`source = launcherEnv | launcherSession`，便于判断 AW 是否经启动器拉起。
 - **退出登录权威在启动器**：`127.0.0.1:8787/logout` 清除 `<root>/.launcher-user.json`；AW 重启后即不再继承身份（若进程 env 仍含旧值，需重启启动器会话）。
-- **外部依赖（非本仓可代劳）**：UM 侧须登记 `http://127.0.0.1:8787/um-callback` 为允许回跳 URI 并携带 `yunji_user`，详见启动器 `um_sso.rs` 顶部说明。
+- **外部依赖（非本仓可代劳）**：在 `https://open.yunjii.cn/in` 一键创建应用（自动落地 UM OAuth 客户端），
+  在控制台把回调域名（`127.0.0.1`）加入应用 `domains` 白名单，并用该应用的 `appid`/`appkey`
+  配置启动器（`UM_CLIENT_ID`/`UM_CLIENT_SECRET`，兼容 `UM_APPID`/`UM_APPKEY`）。
+  启动器侧协议细节见 `E:/软件开发/云集启动器/docs/um-oauth-open-platform.md`。
+
+---
+
+## 5. 独立登录迁移：OAuth 2.1 + OIDC（走 open.yunjii.cn/in）
+
+- **对接入口**：`https://open.yunjii.cn/in`（开放平台自助建档）→ 自动落地 UM OAuth 客户端 →
+  拿 `appid`（client_id）/ `appkey`（client_secret），控制台 `domains` 白名单加入 `127.0.0.1`。
+- **标准端点**（OIDC Discovery：`https://open.yunjii.cn/.well-known/openid-configuration`）：
+  - authorize `https://um.yunjii.cn/php/oauth/authorize.php`
+  - token `https://um.yunjii.cn/php/oauth/token.php`
+  - userinfo `https://um.yunjii.cn/php/oauth/userinfo.php`
+  - 环境变量可覆盖：`UM_AUTHORIZE_URL` / `UM_TOKEN_URL` / `UM_USERINFO_URL` / `UM_SCOPE`。
+- **流程**（`commands/auth.rs`）：
+  1. `start_um_login`：读 `UM_CLIENT_ID`/`UM_APPID` + `UM_CLIENT_SECRET`/`UM_APPKEY` → 起本机
+     `127.0.0.1:0/callback` 回调服务 → 生成 `state` 与 PKCE `code_verifier`（64 位 hex）→
+     返回含 `response_type=code`、`client_id`、`redirect_uri`、`state`、`scope=openid profile`、
+     `code_challenge=S256(verifier)`、`code_challenge_method=S256` 的 `login_url`。
+  2. 前端 `Login.tsx`：识别 `login_url` 含 `/oauth/authorize` 时自动用系统浏览器打开授权页
+     （UM 授权页内可扫码/登录），登录区显示「已在浏览器打开登录页」，不再展示本地二维码/iframe；
+     回跳事件 `um:login-success` / `um:login-failed` 不变。
+  3. 回调 `/callback?code=&state=`：校验 `state` → POST token（`grant_type=authorization_code`、
+     `code`、`client_id`、`client_secret`、`redirect_uri`、`code_verifier`）→ 解析 `code==0`、
+     `access_token`、`refresh_token`、`expires_in`、`user{openid,nickname,avatar}` →
+     再调 userinfo（Bearer）补全 OIDC claims → 合并出 `UmUserInfo` 并 emit 事件。
+  4. `get_um_user_info(token)` 改走 userinfo 端点（`sub`/`nickname`/`picture`，兼容旧 `data` 包裹）。
+- **移除**：旧版 `connect.php?act=login` / `act=callback` / `check_token.php` 调用与本地二维码生成；
+  `UmLoginStartResult` 的 `qrcode_url` / `qr_image_url` / `oauth_code` 字段保留为空串以兼容前端 DTO。
+- **验证**：`cargo test -p aw-desktop --lib` **12 passed**，其中 `auth::tests` 覆盖 RFC 7636 官方向量
+  `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk → E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`、
+  授权 URL 参数与转义、verifier 长度/字符集、凭据缺失显式失败；前端 `npm run build` / `tsc --noEmit` 通过。
 
 ---
 
@@ -73,7 +106,7 @@ UM 登录页 ──302 redirect_uri──> 启动器 127.0.0.1:8787/um-callback?
 - `cargo test -p agent-team --lib um_credentials`：**3 passed / 0 failed**（新增 3 项）；
   `agent-team` 全量单测 822+11+10。
 - 桌面端 `npm run build` / `tsc --noEmit`、`cargo check -p aw-desktop` 通过。
-- P12 真实 release exe CDP 验收复跑：**14/14 PASS**，`desktop-startup.json` 含 `um: null`（未登录态），
+- P12 真实运行态验收复跑（OAuth 登录页改造后）：**14/14 PASS**，`desktop-startup.json` 含 `um: null`（未登录态），
   `consoleErrors: []`，配置与 exe 已还原。
 
 > 未覆盖：真实 UM 回跳登录（需 UM 侧回跳白名单与真实账号），本轮以本地会话文件与 env 注入的
