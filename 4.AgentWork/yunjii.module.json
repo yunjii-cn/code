@@ -1,0 +1,23 @@
+{
+  "id": "com.yunjii.agentwork.desktop",
+  "version": "0.1.0",
+  "display_name": "云集智能体工作台（AW）",
+  "description": "自研 AI 智能体工作台：本地 Qwen4 / Strata-T8 推理引擎与 Claude Code / OpenCode / Codex 执行后端均封装在 AW 内部；含 AgentLoop、工具审批、ACP 常驻会话、文件级 diff 合并与桌面端诊断。由启动器按 yunjii.module.json 声明拉起，启动器只承担路由，不承载应用 UI。首次启动若本机尚无 aw-desktop.exe 会自动构建 release。",
+  "kind": "generic",
+  "capabilities": [
+    "agentwork.desktop",
+    "agentwork.execution",
+    "agentwork.acp",
+    "agentwork.um-sso"
+  ],
+  "source": { "type": "local" },
+  "launch": {
+    "program": "cmd.exe",
+    "args": ["/D", "/S", "/C", "4.AgentWork\\scripts\\launch-desktop.bat"],
+    "restart": { "on_failure": false, "always": false, "max_retries": 0, "backoff_secs": 2.0 },
+    "gpu_mode": "off",
+    "idle_exit_secs": 0
+  },
+  "homepage": "https://gitee.com/yunjii/code",
+  "channel": "stable"
+}

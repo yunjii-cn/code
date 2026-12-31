@@ -339,6 +339,9 @@ P12 把「打包 → 启动 → WebView2 渲染 → 命令与权限 → 关闭�
 
 ### 回归与交付
 
+> 完整的 14 项检查明细、原始 JSON 报告数据、缺陷现象与复现命令见独立验收报告
+> [`docs/P12-DESKTOP-ACCEPTANCE.md`](P12-DESKTOP-ACCEPTANCE.md)。
+
 - `scripts/build-desktop.bat` 实测产出 `target/release/aw-desktop.exe`（`VER_BUILD_TIME=2026.12.30.1807`），
   `verify_desktop_release.py` 校验 PE / 时间戳嵌入 / 前端 dist / 启动快照一致，全部 PASS。
 - `verify_desktop_runtime.py --release` 对**真实 release exe** 14 项检查全绿：
