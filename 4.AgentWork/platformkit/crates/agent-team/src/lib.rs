@@ -73,6 +73,7 @@ mod session_bridge;
 mod file_merge;
 mod context_budget;
 mod execution_settings;
+mod um_credentials;
 
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, EventEmitter};
@@ -114,6 +115,9 @@ pub use context_budget::{
 };
 pub use execution_settings::{
     ExecutionSettings, DEFAULT_ACP_HISTORY_CHARS, SETTINGS_FILE as EXECUTION_SETTINGS_FILE,
+};
+pub use um_credentials::{
+    default_launcher_root, session_file_path, UmCredentialSource, UmCredentials, UmIdentityView,
 };
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,

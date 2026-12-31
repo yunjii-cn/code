@@ -9,3 +9,4 @@ pub mod team;
 pub mod updater;
 pub mod auth;
 pub mod diagnostics;
+pub mod um;

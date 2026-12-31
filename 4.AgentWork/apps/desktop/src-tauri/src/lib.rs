@@ -228,6 +228,8 @@ pub fn run() {
             commands::auth::cancel_um_login,
             // 运行态诊断
             commands::diagnostics::get_runtime_diagnostics,
+            // UM 凭据（来自云集启动器 SSO 会话）
+            commands::um::get_launcher_um_identity,
         ])
         .setup(|app| {
             tracing::info!("AgentWork 桌面端启动完成");

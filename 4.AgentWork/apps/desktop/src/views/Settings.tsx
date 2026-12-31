@@ -839,6 +839,16 @@ export default function Settings() {
                 <Row label="模型 / 提供方" value={`${runtimeDiag.ai.model} (${runtimeDiag.ai.provider})`} />
                 <Row label="ACP 会话数" value={String(runtimeDiag.acpSessionCount)} />
                 <Row label="工作目录租约" value={runtimeDiag.workspaceLeaseOwner ?? "空闲"} />
+                <Row
+                  label="UM 身份（启动器）"
+                  value={
+                    runtimeDiag.um
+                      ? `${runtimeDiag.um.nickname || runtimeDiag.um.openid} · ${
+                          runtimeDiag.um.source === "launcherEnv" ? "环境变量" : "会话文件"
+                        }${runtimeDiag.um.hasToken ? " · 已持凭据" : ""}`
+                      : "未登录"
+                  }
+                />
                 <Row label="快照文件" value={runtimeDiag.startupFile} />
               </div>
             )}

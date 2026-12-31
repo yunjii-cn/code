@@ -4,6 +4,7 @@
 // 写入位置：<app_local_data_dir>/desktop-startup.json
 // 用途：① 一键打包/运行态验收脚本读取；② 用户报障时直接导出，避免口头描述版本。
 
+use agent_team::UmIdentityView;
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
@@ -46,6 +47,8 @@ pub struct RuntimeDiagnostics {
     pub workspace_lease_owner: Option<String>,
     /// 前端构建产物是否随 exe 打包（dist/index.html 相对 exe 或开发目录）
     pub frontend_dist_found: bool,
+    /// 从云集启动器继承的 UM 身份（脱敏；未登录为 None）
+    pub um: Option<UmIdentityView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +134,7 @@ fn collect_diagnostics(
         acp_session_count,
         workspace_lease_owner,
         frontend_dist_found,
+        um: agent_team::UmCredentials::resolve(None).map(|c| c.redacted()),
     }
 }
 

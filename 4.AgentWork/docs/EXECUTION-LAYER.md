@@ -351,3 +351,30 @@ P12 把「打包 → 启动 → WebView2 渲染 → 命令与权限 → 关闭�
 - 代码回归：`cargo test -p agent-team` **819+11+10**、`timeflow-ai` **78**、
   `npm run build` / `tsc --noEmit`、`cargo check -p aw-desktop -p aw-brain-api -p aw-mcp-bridge`
   与 5 个 E2E 全部通过。
+
+## 16. UM 登录凭据接入与启动器模块跨仓对接（2026-12-31 续）
+
+### 结论
+
+AW 作为云集启动器的本地模块被拉起，直接继承启动器的 UM SSO 会话，不再要求二次扫码登录；
+同时补齐启动器模块契约（`gpu_mode` 不抢 GPU 令牌、`idle_exit_secs` 常驻不休眠），把 AW 登记为
+路由层可发现的桌面模块。
+
+### 改动落点
+
+- **启动器侧**（仓 `E:/软件开发/云集启动器`，commit `09fd96c`）：`module.rs` 补 `gpu_mode` / `idle_exit_secs`
+  映射与单测；`modules.catalog.json` 新增 `agentwork` 条目（`commit` 钉死 AW 侧提交）；
+  新增 `docs/agentwork-module-integration.md`；`docs/discovery-module-contract.md` 增补两字段。
+- **AW 侧**：`4.AgentWork/yunjii.module.json` 声明模块契约，`scripts/launch-desktop.bat` 为启动入口。
+- **AW 凭据解析**：`agent-team::um_credentials`（`env > 会话文件`、`redacted()`、`inject_env()`），
+  桌面端新增 `get_launcher_um_identity` 命令、`Login.tsx` 自动继承身份、`Settings` 诊断区展示来源。
+
+> 详细数据流、安全边界与验证记录见 [`docs/UM-CREDENTIALS.md`](UM-CREDENTIALS.md)。
+
+### 回归与交付
+
+- `cargo test -p agent-team`：**822+11+10 全过**（新增 `um_credentials` 3 项）。
+- 桌面端 `npm run build` / `tsc --noEmit`、`cargo check -p aw-desktop` 通过。
+- `verify_desktop_runtime.py` 复跑 **14/14 PASS**，`desktop-startup.json` 含 `um: null`（未登录态）、
+  `consoleErrors: []`，配置与 exe 已还原。
+- 未覆盖：真实 UM 回跳登录（需 UM 侧回跳白名单与真实账号）。

@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme-store";
-import { startUmLogin, cancelUmLogin, openExternalUrl } from "@/lib/tauri";
+import { startUmLogin, cancelUmLogin, openExternalUrl, getLauncherUmIdentity } from "@/lib/tauri";
 import { listen } from "@tauri-apps/api/event";
 import { useAuth, storeUser, type StoredUser } from "@/lib/auth-store";
 import { BRAND } from "@/lib/brand";
@@ -424,6 +424,20 @@ export default function Login() {
       try {
         setLoading(true);
         setError("");
+        // 优先复用云集启动器的 UM 会话（env 注入或 <root>/.launcher-user.json），
+        // 经启动器拉起时无需二次扫码登录。
+        const inherited = await getLauncherUmIdentity().catch(() => null);
+        if (inherited && inherited.openid && inherited.hasToken) {
+          storeUser({
+            nickname: inherited.nickname || "云集用户",
+            avatar: inherited.avatar,
+            faceimg: inherited.avatar,
+            social_uid: inherited.openid,
+          });
+          setStatus("success");
+          setTimeout(() => navigate("/", { replace: true }), 300);
+          return;
+        }
         const data = await startUmLogin();
         setLoginData(data);
         setStatus("waiting");

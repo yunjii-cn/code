@@ -1181,6 +1181,19 @@ export interface AiDiagnostics {
   enabled: boolean;
 }
 
+export type UmCredentialSource = "launcherEnv" | "launcherSession";
+
+/** 脱敏 UM 身份（不含 token 原文） */
+export interface UmIdentityView {
+  openid: string;
+  nickname: string;
+  avatar: string;
+  expiresAt: number | null;
+  hasToken: boolean;
+  hasAccessToken: boolean;
+  source: UmCredentialSource;
+}
+
 export interface RuntimeDiagnostics {
   appName: string;
   version: string;
@@ -1196,8 +1209,14 @@ export interface RuntimeDiagnostics {
   acpSessionCount: number;
   workspaceLeaseOwner: string | null;
   frontendDistFound: boolean;
+  um: UmIdentityView | null;
 }
 
 export async function getRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   return invoke<RuntimeDiagnostics>("get_runtime_diagnostics");
+}
+
+/** 读取从云集启动器继承的 UM 身份（未登录返回 null） */
+export async function getLauncherUmIdentity(): Promise<UmIdentityView | null> {
+  return invoke<UmIdentityView | null>("get_launcher_um_identity");
 }
