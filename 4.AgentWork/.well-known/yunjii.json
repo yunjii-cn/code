@@ -1,0 +1,17 @@
+{
+  "name": "AgentWork · AI 智能体工作台",
+  "type": "app",
+  "protocols": [
+    "oidc",
+    "mcp"
+  ],
+  "capabilities": [
+    "agent-workbench",
+    "execution-layer",
+    "acp-sessions",
+    "file-merge"
+  ],
+  "mcp_endpoint": "https://aw.yunjii.cn/mcp",
+  "repo": "https://github.com/yunjii-cn/code.git",
+  "verify": "f6ce40ca87f7f210c4bf743cbb88110e"
+}

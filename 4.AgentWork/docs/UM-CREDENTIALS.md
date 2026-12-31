@@ -111,3 +111,28 @@ UM 登录页 ──302 redirect_uri──> 启动器 127.0.0.1:8787/um-callback?
 
 > 未覆盖：真实 UM 回跳登录（需 UM 侧回跳白名单与真实账号），本轮以本地会话文件与 env 注入的
 > 单元/端到端断言验证解析链路。
+
+
+---
+
+## 6. AI 全流程接入实测（domain-proof 自助发号，2026-12-31）
+
+按 `open.yunjii.cn/.well-known/agent.json` 的 `site-self-onboard` 技能，站点 AI 自己走完 open+UM 对接，
+无需真人会话、无需填表、无需令牌：
+
+| 步骤 | 动作 | 结果 |
+|---|---|---|
+| 1 | `node web/scripts/site-self-onboard.mjs plan aw.yunjii.cn --project 4.AgentWork` | 生成 `4.AgentWork/.well-known/yunjii.json` |
+| 2 | 部署声明到 `aw.yunjii.cn` 站点根 | `https://aw.yunjii.cn/.well-known/yunjii.json` → 200 |
+| 3 | `finish aw.yunjii.cn`（联邦 join 回抓自证） | `status=1` verified |
+| 4 | onboard（domain-proof 档） | UM `appid=100023`，`appkey` 仅经响应回传；`admission=green` |
+| 5 | 回调域名白名单 | UM `um_apps.domains` 扩为 `["aw.yunjii.cn","127.0.0.1","localhost"]`，应用名 `AgentWork · AI 智能体工作台` |
+
+- 声明文件 `4.AgentWork/.well-known/yunjii.json` 为公开字段（name/type/protocols/capabilities/mcp_endpoint/repo/verify），
+  不含任何凭据；`verify` 由平台下发用于域名自证。
+- 凭据落点：云集库 `site/aw/UM_CLIENT_ID` / `site/aw/UM_CLIENT_SECRET`；本机用户级环境变量
+  `UM_CLIENT_ID` / `UM_CLIENT_SECRET`（AW 独立登录与启动器共用同一 OAuth 客户端）。
+- 实测：`GET /login`（启动器 CLI web）→ 302 到 `um.yunjii.cn/php/oauth/authorize.php?client_id=100023&redirect_uri=http://127.0.0.1:8787/um-callback&...`；
+  UM 授权页对 `127.0.0.1` / `localhost` / `aw.yunjii.cn` 三个回调均返回「授权登录 - AgentWork · AI 智能体工作台」。
+
+> 未覆盖：真实账号在授权页完成登录后的 code 换 token 回跳（需真人扫码/登录一次）。

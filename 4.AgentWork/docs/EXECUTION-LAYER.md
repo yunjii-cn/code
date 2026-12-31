@@ -409,3 +409,12 @@ PKCE S256）**，Issuer `https://um.yunjii.cn`，端点来自
   `npm run build` + `tsc --noEmit` 通过；`verify_desktop_runtime.py` **14/14 PASS**。
 - 未覆盖：真实账号下的 UM 授权回跳（需在 `open.yunjii.cn/in` 创建应用并把 `127.0.0.1` 加入
   控制台域名白名单，本机无该凭据；以 mock OAuth 服务验证协议链路）。
+
+
+## 18. UM OAuth 客户端 AI 全流程自助发号（2026-12-31 续）
+
+- 走 open 平台 `site-self-onboard`（domain-proof）：`aw.yunjii.cn` 部署 `/.well-known/yunjii.json` → 联邦 join `status=1`
+  → onboard 自动发号 UM `appid=100023`；回调白名单扩为 `aw.yunjii.cn / 127.0.0.1 / localhost`。
+- 凭据落云集库 `site/aw/UM_CLIENT_ID` / `site/aw/UM_CLIENT_SECRET`，本机用户级 env 同名注入；明文不入 git。
+- 实测：启动器 CLI `GET /login` → 302 到 `um.yunjii.cn/php/oauth/authorize.php?client_id=100023&redirect_uri=http://127.0.0.1:8787/um-callback&code_challenge_method=S256`；
+  UM 授权页对三个回调均正常渲染。详见 [`docs/UM-CREDENTIALS.md`](UM-CREDENTIALS.md) §6。
