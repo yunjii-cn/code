@@ -432,3 +432,25 @@ PKCE S256）**，Issuer `https://um.yunjii.cn`，端点来自
   按 catalog 钉死 commit 拉取至 `%TEMP%/yunjii-modcache-aw`，`yunjii.module.json` 解析出 `gpu_mode=off`、`idle_exit_secs=0`。
 - 文档：`docs/UM-CREDENTIALS.md` §7；启动器 `docs/agentwork-module-integration.md` §6。
 
+## 20. 启动器模块真实拉起 + UM 环境注入闭环（2027-01-01）
+
+补齐 §19 留下的「`module-install` 之后的实际 start」，不改动启动器核心逻辑，仅加固 AW 侧启动/构建脚本并做端到端实测。
+
+- **脚本加固（commit `5dba730`）**
+  - `scripts/launch-desktop.bat`：新增 `AW_DESKTOP_EXE` 显式覆盖（预构建复用 / CI / 验收）；按 `CARGO_TARGET_DIR\release` 找 exe；
+    缺失时冷启动前按需 `pnpm install --frozen-lockfile`（缺 pnpm 显式失败），再调 `build-desktop.bat`。
+  - `scripts/build-desktop.bat`：改为桌面端定向构建 `pnpm --filter @aw/desktop build`（原根 `npm run build` 会连带 web/cli
+    且要求整个 workspace 已装依赖）；缺失 `apps/desktop/node_modules` 时先 `pnpm install`；定位 exe 兼容 `CARGO_TARGET_DIR`。
+- **端到端实测**（启动器 `web --addr 127.0.0.1:8799` + 隔离根 `YUNJII_COMFY_ROOT` 下模拟 UM 会话 +
+  `AW_DESKTOP_EXE` 指向本机 `target/release/aw-desktop.exe`，全程走 `POST /invoke` 的 `ctrl` 桥）：
+  - `launcher.modules.run` 冷启 **27.3s**（含 gitee SSH 克隆）/ 热启 **1.8s** → 实例 `云集智能体工作台（aw）-1`，
+    `launcher.instances.list` 显示 `phase=ready`、`stage=running`；
+  - 子进程 `aw-desktop.exe` 窗口标题 `云集智能体工作台 v2027.01.01.1201`；
+  - `desktop-startup.json` 的 `um = { openid: om_launcher_e2e_user, nickname: "E2E Launcher User", hasToken: true, source: "launcherEnv" }`
+    —— 启动器 `inject_mayhub_um_env` 注入的 `MAYHUB_UM_*` 被 AW 消费且只沉淀脱敏视图；
+  - `launcher.instance.stop` 返回 `stopped: true`，`aw-desktop.exe` 随进程树清除，实例 `phase=stopped`。
+- **回归**：`scripts/build-desktop.bat` 实跑通过（`verify_desktop_release.py` 六项全绿，buildTime `2027.01.01.1201`）。
+- **边界**：干净克隆下的冷构建（`pnpm install` + 全量 release 编译）只做脚本审查与 `pnpm --filter @aw/desktop build` 本地验证，
+  未在无缓存目录跑完整轮；实例表由常驻服务（web / 网关 / 桌面端）持有，一次性 CLI `ctrl` 起的进程不托管。
+- 文档：启动器 `docs/agentwork-module-integration.md` §8。
+
