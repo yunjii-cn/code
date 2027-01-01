@@ -21,12 +21,14 @@ set "ROOT=%CD%"
 set "EXE="
 if defined AW_DESKTOP_EXE if exist "%AW_DESKTOP_EXE%" set "EXE=%AW_DESKTOP_EXE%"
 if not defined EXE if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\release\aw-desktop.exe" set "EXE=%CARGO_TARGET_DIR%\release\aw-desktop.exe"
-if not defined EXE if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
-if not defined EXE if exist "target\debug\aw-desktop.exe" set "EXE=target\debug\aw-desktop.exe"
-if not defined EXE if exist "apps\desktop\src-tauri\target\release\aw-desktop.exe" set "EXE=apps\desktop\src-tauri\target\release\aw-desktop.exe"
+if not defined EXE if not defined CARGO_TARGET_DIR if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
+if not defined EXE if not defined CARGO_TARGET_DIR if exist "target\debug\aw-desktop.exe" set "EXE=target\debug\aw-desktop.exe"
+if not defined EXE if not defined CARGO_TARGET_DIR if exist "apps\desktop\src-tauri\target\release\aw-desktop.exe" set "EXE=apps\desktop\src-tauri\target\release\aw-desktop.exe"
 
 if not defined EXE (
   echo [AW] aw-desktop.exe not found; cold-start build
+  echo [AW] first cold release build uses LTO and can take 10+ minutes;
+  echo [AW] progress is mirrored to the launcher instance logs ^(launcher.instance.logs^).
   where pnpm >nul 2>&1
   if errorlevel 1 (
     echo [FAIL] pnpm not found. Install pnpm 9+ ^(corepack enable pnpm^) or set AW_DESKTOP_EXE.
@@ -46,7 +48,7 @@ if not defined EXE (
     exit /b 1
   )
   if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\release\aw-desktop.exe" set "EXE=%CARGO_TARGET_DIR%\release\aw-desktop.exe"
-  if not defined EXE if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
+  if not defined EXE if not defined CARGO_TARGET_DIR if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
 )
 
 if not defined EXE (

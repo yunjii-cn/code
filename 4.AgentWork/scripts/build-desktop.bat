@@ -68,11 +68,14 @@ if not defined BUNDLES (
 
 echo [4/5] Locating executable...
 set "EXE="
-if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\release\aw-desktop.exe" set "EXE=%CARGO_TARGET_DIR%\release\aw-desktop.exe"
-if not defined EXE if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
-if not defined EXE if exist "src-tauri\target\release\aw-desktop.exe" set "EXE=src-tauri\target\release\aw-desktop.exe"
+if defined CARGO_TARGET_DIR (
+  if exist "%CARGO_TARGET_DIR%\release\aw-desktop.exe" set "EXE=%CARGO_TARGET_DIR%\release\aw-desktop.exe"
+) else (
+  if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
+  if not defined EXE if exist "apps\desktop\src-tauri\target\release\aw-desktop.exe" set "EXE=apps\desktop\src-tauri\target\release\aw-desktop.exe"
+)
 if not defined EXE (
-  echo [FAIL] aw-desktop.exe not found in target\release.
+  echo [FAIL] aw-desktop.exe not found ^(looked in CARGO_TARGET_DIR\release or target\release^).
   exit /b 1
 )
 echo [OK] %EXE%
