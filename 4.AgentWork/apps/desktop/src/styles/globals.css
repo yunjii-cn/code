@@ -1,3 +1,7 @@
+/* 站内品牌令牌单一真相源：与 work.yunjii.cn / aw.yunjii.cn 共用同一份设计变量。
+   @import 必须在所有规则之前（含 @tailwind）。 */
+@import "../../../../../site-shared/styles/tokens.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -7,10 +11,10 @@
 .dark {
   color-scheme: dark;
 
-  /* 品牌色 */
-  --brand-primary: #3b82f6;
-  --brand-hover: #2563eb;
-  --brand-light: #1e3a8a;
+  /* 品牌色：对齐站内令牌（site-shared/styles/tokens.css），不再自成一套 blue-500 */
+  --brand-primary: var(--aw-primary);   /* #1e6cf0 */
+  --brand-hover: var(--aw-hover);       /* #1553c7 */
+  --brand-light: #1e3a8a;              /* 深色强调，桌面端专属 */
 
   /* 状态色 */
   --status-success: #22c55e;
@@ -63,8 +67,8 @@
 .light {
   color-scheme: light;
 
-  --brand-primary: #2563eb;
-  --brand-hover: #1d4ed8;
+  --brand-primary: var(--aw-primary);   /* 与暗色同色，站内品牌不随主题漂移 */
+  --brand-hover: var(--aw-hover);
   --brand-light: #dbeafe;
 
   --status-success: #059669;
@@ -155,17 +159,17 @@ body {
 
 /* 亮色模式：品牌色按钮加深以保证白字对比度 */
 .light .bg-brand-600 {
-  background-color: #2563eb !important;
+  background-color: var(--aw-primary) !important;
 }
 
 .light .bg-brand-600:hover {
-  background-color: #1d4ed8 !important;
+  background-color: var(--aw-hover) !important;
 }
 
 /* 亮色模式：输入框聚焦阴影 */
 .light input:focus,
 .light textarea:focus {
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  box-shadow: 0 0 0 3px rgba(30, 108, 240, 0.12);
 }
 
 /* 亮色模式：绿色/红色提示条降饱和 */
@@ -178,7 +182,7 @@ body {
 }
 
 .light .bg-brand-950\/30 {
-  background-color: rgba(37, 99, 235, 0.08) !important;
+  background-color: rgba(30, 108, 240, 0.08) !important;
 }
 
 /* ── 登录页动画 ──────────────────────────────── */
@@ -252,8 +256,8 @@ body {
   left: 0;
   right: 0;
   height: 2px;
-  background: linear-gradient(90deg, transparent, rgba(59, 130, 246, 0.8), transparent);
-  box-shadow: 0 0 12px rgba(59, 130, 246, 0.6);
+  background: linear-gradient(90deg, transparent, rgba(30, 108, 240, 0.8), transparent);
+  box-shadow: 0 0 12px rgba(30, 108, 240, 0.6);
   animation: login-scan-line 2.5s ease-in-out infinite;
 }
 
@@ -261,9 +265,9 @@ body {
   background: linear-gradient(
     90deg,
     rgba(255, 255, 255, 0.9) 0%,
-    rgba(59, 130, 246, 0.9) 25%,
-    rgba(147, 197, 253, 0.9) 50%,
-    rgba(59, 130, 246, 0.9) 75%,
+    rgba(30, 108, 240, 0.9) 25%,
+    rgba(91, 155, 255, 0.9) 50%,
+    rgba(30, 108, 240, 0.9) 75%,
     rgba(255, 255, 255, 0.9) 100%
   );
   background-size: 200% auto;
@@ -281,14 +285,14 @@ body {
 @keyframes login-title-glow {
   0%, 100% {
     background-position: 0% center;
-    text-shadow: 0 0 20px rgba(59, 130, 246, 0.15), 0 0 40px rgba(59, 130, 246, 0.05);
+    text-shadow: 0 0 20px rgba(30, 108, 240, 0.15), 0 0 40px rgba(30, 108, 240, 0.05);
   }
   25% {
     background-position: 100% center;
   }
   50% {
     background-position: 100% center;
-    text-shadow: 0 0 28px rgba(59, 130, 246, 0.35), 0 0 56px rgba(59, 130, 246, 0.12), 0 0 80px rgba(6, 182, 212, 0.08);
+    text-shadow: 0 0 28px rgba(30, 108, 240, 0.35), 0 0 56px rgba(30, 108, 240, 0.12), 0 0 80px rgba(91, 155, 255, 0.08);
   }
   75% {
     background-position: 0% center;
@@ -298,14 +302,14 @@ body {
 @keyframes login-title-glow-light {
   0%, 100% {
     background-position: 0% center;
-    text-shadow: 0 0 16px rgba(37, 99, 235, 0.12), 0 0 32px rgba(37, 99, 235, 0.04);
+    text-shadow: 0 0 16px rgba(30, 108, 240, 0.12), 0 0 32px rgba(30, 108, 240, 0.04);
   }
   25% {
     background-position: 100% center;
   }
   50% {
     background-position: 100% center;
-    text-shadow: 0 0 24px rgba(37, 99, 235, 0.28), 0 0 48px rgba(37, 99, 235, 0.1), 0 0 64px rgba(6, 182, 212, 0.06);
+    text-shadow: 0 0 24px rgba(30, 108, 240, 0.28), 0 0 48px rgba(30, 108, 240, 0.1), 0 0 64px rgba(91, 155, 255, 0.06);
   }
   75% {
     background-position: 0% center;
@@ -315,11 +319,11 @@ body {
 .login-title-glow {
   background: linear-gradient(
     90deg,
-    #3b82f6 0%,
-    #22d3ee 25%,
-    #818cf8 50%,
-    #22d3ee 75%,
-    #3b82f6 100%
+    #1e6cf0 0%,
+    #5b9bff 25%,
+    #1e6cf0 50%,
+    #5b9bff 75%,
+    #1e6cf0 100%
   );
   background-size: 200% auto;
   -webkit-background-clip: text;
@@ -331,11 +335,11 @@ body {
 .light .login-title-glow {
   background: linear-gradient(
     90deg,
-    #2563eb 0%,
-    #06b6d4 25%,
-    #6366f1 50%,
-    #06b6d4 75%,
-    #2563eb 100%
+    #1e6cf0 0%,
+    #5b9bff 25%,
+    #1e6cf0 50%,
+    #5b9bff 75%,
+    #1e6cf0 100%
   );
   background-size: 200% auto;
   -webkit-background-clip: text;

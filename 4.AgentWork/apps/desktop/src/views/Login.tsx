@@ -107,10 +107,12 @@ function CollaborationNetwork({
     const onResize = () => measure();
     window.addEventListener("resize", onResize);
 
-    const primaryColor = isLight ? "59, 130, 246" : "96, 165, 250";
-    const secondaryColor = isLight ? "139, 92, 246" : "167, 139, 250";
-    const tertiaryColor = isLight ? "6, 182, 212" : "34, 211, 238";
-    const glowColor = isLight ? "234, 179, 8" : "129, 140, 248";
+    // 站内品牌配色（site-shared/styles/tokens.css）：AW 蓝 #1e6cf0 / soft #5b9bff。
+    // 旧版自成一套的蓝紫青靛琥珀已随登录页品牌化统一收敛。
+    const primaryColor = "30, 108, 240";
+    const secondaryColor = "91, 155, 255";
+    const tertiaryColor = "30, 108, 240";
+    const glowColor = isLight ? "30, 108, 240" : "91, 155, 255";
 
     const nodeCount = 6;
     const baseOrbitRadius = 145;
@@ -479,15 +481,9 @@ export default function Login() {
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex overflow-hidden ${isLight ? "light bg-[#f8fafc]" : "bg-[#02040a]"}`}
+      className={`fixed inset-0 z-50 flex overflow-hidden bg-aw-mesh ${isLight ? "light" : "dark"}`}
     >
-      <div
-        className={`absolute inset-0 pointer-events-none ${
-          isLight
-            ? "bg-[radial-gradient(ellipse_at_60%_32%,rgba(59,130,246,0.08),transparent_45%)]"
-            : "bg-[radial-gradient(ellipse_at_60%_32%,rgba(37,99,235,0.12),transparent_45%)]"
-        }`}
-      />
+      {/* 站内品牌网格底纹（与 aw.yunjii.cn 同一套 bg-aw-mesh / --color-bg 令牌） */}
 
       <div className="relative z-10 flex w-full h-full items-center justify-center px-6 lg:px-16 xl:px-24">
         <div className="flex w-full max-w-6xl items-stretch gap-8 lg:gap-16">
@@ -511,15 +507,9 @@ export default function Login() {
               style={{
                 right: "14%",
                 top: "12%",
-                background: isLight
-                  ? "radial-gradient(circle at 35% 35%, rgba(251,191,36,0.9), rgba(234,179,8,0.6))"
-                  : "radial-gradient(circle at 35% 35%, rgba(167,139,250,0.9), rgba(99,102,241,0.6))",
-                boxShadow: isLight
-                  ? "0 0 30px rgba(251,191,36,0.5), 0 0 60px rgba(251,191,36,0.25), 0 4px 20px rgba(234,179,8,0.4)"
-                  : "0 0 30px rgba(129,140,248,0.5), 0 0 60px rgba(129,140,248,0.25), 0 4px 20px rgba(99,102,241,0.4)",
-                border: isLight
-                  ? "2px solid rgba(251,191,36,0.5)"
-                  : "2px solid rgba(167,139,250,0.5)",
+                background: "linear-gradient(135deg, var(--aw-primary), var(--aw-soft))",
+                boxShadow: "var(--shadow-glow), 0 4px 20px rgba(30, 108, 240, 0.28)",
+                border: "2px solid rgba(255, 255, 255, 0.35)",
               }}
               title="切换主题"
             >
@@ -532,31 +522,39 @@ export default function Login() {
 
             {/* 品牌内容 */}
             <div className="relative z-10 animate-login-fade-up px-2">
+              {/* 站内品牌头：与 aw.yunjii.cn Navbar 同款 AW 蓝渐变方块 + AgentWork，
+                  云集红（--yj-red）作为站内母品牌标识 */}
               <div className="flex items-center gap-3 mb-8">
-                <img src={BRAND.logo} alt={BRAND.name} className="w-10 h-10 rounded-xl shadow-lg shadow-brand-500/25" />
-                <div
-                  className="text-[26px] font-extrabold tracking-tight leading-none"
-                  style={{ color: isLight ? "#0f172a" : "#ffffff" }}
-                >
-                  AgentWork
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[var(--aw-primary)] to-[var(--aw-soft)] flex items-center justify-center text-white text-sm font-bold shadow-[var(--shadow-glow)]">
+                  AW
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[26px] font-extrabold tracking-tight leading-none text-[var(--color-text)]">
+                    AgentWork
+                  </span>
+                  <span
+                    className="text-[11px] font-medium px-1.5 py-0.5 rounded"
+                    style={{ background: "var(--yj-red)", color: "#fff" }}
+                  >
+                    云集
+                  </span>
                 </div>
               </div>
 
               <div
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium mb-6 ${
-                  isLight
-                    ? "bg-brand-50/80 text-brand-600 border border-brand-100"
-                    : "bg-brand-500/10 text-brand-400 border border-brand-500/20"
-                }`}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium mb-6 border"
+                style={{
+                  background: "var(--color-surface)",
+                  borderColor: "var(--color-border)",
+                  color: "var(--color-aw-primary)",
+                }}
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>AI 原生智能工作空间</span>
               </div>
 
               <h1
-                className={`text-3xl lg:text-4xl xl:text-5xl font-extrabold tracking-tight mb-6 ${
-                  isLight ? "text-slate-900" : "text-white"
-                }`}
+                className="text-3xl lg:text-4xl xl:text-5xl font-extrabold tracking-tight mb-6 text-[var(--color-text)]"
                 style={{ lineHeight: 1.15 }}
               >
                 <div
@@ -573,11 +571,7 @@ export default function Login() {
                 </div>
               </h1>
 
-              <p
-                className={`text-base lg:text-lg leading-relaxed mb-10 max-w-md ${
-                  isLight ? "text-slate-500" : "text-zinc-400"
-                }`}
-              >
+              <p className="text-base lg:text-lg leading-relaxed mb-10 max-w-md text-[var(--color-text-muted)]">
                 用对话即可为团队创建专属 AI 员工，自动分工、沉淀经验、持续进化。
                 覆盖研发、运营、营销等多种业务场景，如同管理一支真实的数字化团队。
               </p>
@@ -588,28 +582,16 @@ export default function Login() {
                   return (
                     <div
                       key={item.title}
-                      className={`flex-1 p-3.5 rounded-2xl border transition-all ${
-                        isLight
-                          ? "bg-white/60 border-slate-200/70 hover:bg-white/90 hover:border-brand-200 shadow-sm backdrop-blur-sm"
-                          : "bg-white/5 border-white/10 hover:bg-white/10 hover:border-brand-500/30 backdrop-blur-sm"
-                      }`}
+                      className="flex-1 p-3.5 rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] hover:border-[var(--color-border-hover)] transition-all backdrop-blur-sm"
                       style={{ animationDelay: `${0.3 + idx * 0.08}s` }}
                     >
                       <div className="w-8 h-8 rounded-lg bg-brand-500/10 flex items-center justify-center mb-2">
                         <Icon className="w-4 h-4 text-brand-500" />
                       </div>
-                      <div
-                        className={`text-xs font-semibold mb-0.5 ${
-                          isLight ? "text-slate-800" : "text-zinc-200"
-                        }`}
-                      >
+                      <div className="text-xs font-semibold mb-0.5 text-[var(--color-text)]">
                         {item.title}
                       </div>
-                      <div
-                        className={`text-[10px] leading-relaxed ${
-                          isLight ? "text-slate-500" : "text-zinc-500"
-                        }`}
-                      >
+                      <div className="text-[10px] leading-relaxed text-[var(--color-text-faint)]">
                         {item.desc}
                       </div>
                     </div>
@@ -627,18 +609,15 @@ export default function Login() {
             style={{ animationDelay: "0.15s" }}
           >
             <div
-              className={`rounded-3xl border p-8 shadow-2xl backdrop-blur-xl ${
-                isLight
-                  ? "bg-white/70 border-white/60 shadow-slate-200/40"
-                  : "bg-white/5 border-white/10 shadow-black/40"
-              }`}
+              className="rounded-3xl border p-8 backdrop-blur-xl"
+              style={{
+                background: "var(--color-surface)",
+                borderColor: "var(--color-border)",
+                boxShadow: "var(--shadow-card-hover)",
+              }}
             >
               <div className="text-center mb-6">
-                <h2
-                  className={`text-xl font-bold ${
-                    isLight ? "text-slate-900" : "text-white"
-                  }`}
-                >
+                <h2 className="text-xl font-bold text-[var(--color-text)]">
                   云集智能体工作台
                 </h2>
               </div>
@@ -687,11 +666,12 @@ export default function Login() {
                   {/* 登录区：OAuth 2.1 由系统浏览器承载授权页；旧流程回退二维码 / iframe */}
                   {isOAuthAuthorizeUrl(loginData?.login_url) ? (
                     <div
-                      className={`w-[200px] h-[200px] mx-auto rounded-2xl mb-5 flex flex-col items-center justify-center gap-2 border ${
-                        isLight
-                          ? "bg-slate-50 border-slate-200 text-slate-600"
-                          : "bg-white/5 border-white/10 text-zinc-300"
-                      }`}
+                      className="w-[200px] h-[200px] mx-auto rounded-2xl mb-5 flex flex-col items-center justify-center gap-2 border"
+                      style={{
+                        background: "var(--color-surface-alt)",
+                        borderColor: "var(--color-border)",
+                        color: "var(--color-text-muted)",
+                      }}
                     >
                       <ExternalLink className="w-7 h-7 text-brand-500" />
                       <span className="text-xs font-medium">已在浏览器打开登录页</span>
@@ -810,11 +790,7 @@ export default function Login() {
         </div>
       </div>
 
-      <div
-        className={`absolute bottom-6 left-0 right-0 z-10 flex justify-center text-[11px] ${
-          isLight ? "text-slate-400" : "text-zinc-600"
-        }`}
-      >
+      <div className="absolute bottom-6 left-0 right-0 z-10 flex justify-center text-[11px] text-[var(--color-text-faint)]">
         <span>
           {BRAND.copyright}
         </span>
