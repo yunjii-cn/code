@@ -86,6 +86,6 @@ if errorlevel 1 (
   echo [FAIL] release verification failed.
   exit /b 1
 )
-echo [DONE] Desktop build ready: %ROOT%\%EXE%
+echo [DONE] Desktop build ready: %EXE%
 endlocal
 exit /b 0

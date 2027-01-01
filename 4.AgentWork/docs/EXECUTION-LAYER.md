@@ -451,6 +451,36 @@ PKCE S256）**，Issuer `https://um.yunjii.cn`，端点来自
   - `launcher.instance.stop` 返回 `stopped: true`，`aw-desktop.exe` 随进程树清除，实例 `phase=stopped`。
 - **回归**：`scripts/build-desktop.bat` 实跑通过（`verify_desktop_release.py` 六项全绿，buildTime `2027.01.01.1201`）。
 - **边界**：干净克隆下的冷构建（`pnpm install` + 全量 release 编译）只做脚本审查与 `pnpm --filter @aw/desktop build` 本地验证，
-  未在无缓存目录跑完整轮；实例表由常驻服务（web / 网关 / 桌面端）持有，一次性 CLI `ctrl` 起的进程不托管。
+  未在无缓存目录跑完整轮（已由 §21 补齐）；实例表由常驻服务（web / 网关 / 桌面端）持有，一次性 CLI `ctrl` 起的进程不托管。
 - 文档：启动器 `docs/agentwork-module-integration.md` §8。
+
+## 21. 干净克隆冷构建实跑（2027-01-01）
+
+补齐 §20 遗留的「干净克隆下完整冷构建」边界。启动器核心零改动，只修 AW 侧脚本的路径兜底与显示串。
+
+- **前置修正**
+  - `scripts/build-desktop.bat`：exe 兜底路径 `src-tauri\target\release` 修正为 `apps\desktop\src-tauri\target\release`；
+    当 `CARGO_TARGET_DIR` 已定义时只在该 target 内查找，不再回落到仓库旧 `target\release`（避免复用过期产物）。
+  - `scripts/launch-desktop.bat`：同源收敛（`CARGO_TARGET_DIR` 定义时只查该 target）；冷启动三行提示（首次 release 用 LTO、可能 10 分钟以上、
+    进度镜像到启动器实例日志 `launcher.instance.logs`）；`Launching` 显示串不再拼 `%ROOT%`（此前 `CARGO_TARGET_DIR` 为绝对路径时会显示成
+    `C:\...\4.AgentWork\D:/AppData/...`）。
+- **实验条件**：`%LOCALAPPDATA%\yunjii\modcache\git_gitee.com_yunjii_code.git` 重命名为 `.bak-cold20270101`（等价无克隆缓存）；
+  `CARGO_TARGET_DIR=D:\AppData\aw-cold-target`（空目录，C 盘仅余 8.8G）；`CARGO_BUILD_JOBS=12`；**不设** `AW_DESKTOP_EXE`；
+  隔离根 `YUNJII_COMFY_ROOT=E:/软件开发/temp/aw-cold-root` 放模拟 UM 会话；启动器 `web --addr 127.0.0.1:8799`，全程 `POST /invoke` ctrl 桥。
+- **实测时间线（本地时间 2027-01-01）**：
+
+| 阶段 | 实测 | 证据 |
+|---|---|---|
+| `launcher.modules.run` 同步返回（含 gitee SSH 克隆 + 钉死校验 + spawn） | 16.0s | 克隆目录创建 12:20:40；返回实例 `云集智能体工作台（aw）-0` |
+| `pnpm install --frozen-lockfile` | 至 12:21:18（约 34s） | 日志 `Packages: +149` → `Progress: resolved 149 … added 149` |
+| `pnpm --filter @aw/desktop build`（tsc + vite） | 至 12:21:41（约 23s） | `build-version: 2027.01.01.1221`；`dist/index.html` mtime 12:21:41 |
+| `cargo build --release -p aw-desktop`（空 target、LTO thin、codegen-units=1） | 12:21:41 → 12:31:41 = **10m00s** | `[PASS] desktop release artifact verified` → `[DONE] Desktop build ready: D:\AppData\aw-cold-target\release\aw-desktop.exe`；target 体积 2.11 GB |
+| `aw-desktop.exe` 拉起 | 12:31:45（+4s） | `desktop-startup.json` version/buildTime `2027.01.01.1221`、`um.source="launcherEnv"`、pid 27280 |
+| `launcher.instance.stop` | 即时 | `stopped: true, port_released: true`；`aw-desktop.exe` 与监督 `cmd.exe`(80208) 均清除，实例 `phase=stopped` |
+
+- **结论**：无克隆、无 node_modules、空 target 的前提下，`launcher.modules.run` 一条调用即完成
+  克隆 → 依赖安装 → 前端构建 → release 编译 → 产物自验 → 拉起 → UM 注入，全程无人工介入；
+  从调用到窗口出现约 **11 分 17 秒**（16s + 34s + 23s + 600s + 4s），主要成本在 `lto="thin"` + `codegen-units=1` 的全量 release。
+- **边界**：默认 `CARGO_TARGET_DIR` 未设时 target 落在克隆目录内 `4.AgentWork\target`（约 2.1 GB），C 盘余量小的机器建议显式设到其他盘；
+  冷构建日志镜像到启动器实例日志环形缓冲（500 行），最早输出会被滚动覆盖，构建中可用 `launcher.instance.logs` 观察阶段。
 

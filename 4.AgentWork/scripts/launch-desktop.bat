@@ -56,7 +56,7 @@ if not defined EXE (
   exit /b 1
 )
 
-echo [AW] Launching %ROOT%\%EXE%
+echo [AW] Launching %EXE%
 start /wait "" "%EXE%" %*
 set "RC=%ERRORLEVEL%"
 endlocal & exit /b %RC%
