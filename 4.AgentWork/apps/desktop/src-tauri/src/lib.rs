@@ -226,6 +226,7 @@ pub fn run() {
             commands::auth::start_um_login,
             commands::auth::get_um_user_info,
             commands::auth::cancel_um_login,
+            commands::auth::logout_um,
             // 运行态诊断
             commands::diagnostics::get_runtime_diagnostics,
             // UM 凭据（来自云集启动器 SSO 会话）

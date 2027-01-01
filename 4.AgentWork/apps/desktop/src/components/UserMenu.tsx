@@ -28,6 +28,7 @@ import { clsx } from "clsx";
 import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme-store";
 import { useAuth, type UserInfo } from "@/lib/auth-store";
+import { logoutUm } from "@/lib/tauri";
 import { getAppVersion } from "@/lib/version";
 
 interface MenuItem {
@@ -75,9 +76,10 @@ export default function UserMenu({ compact = false }: UserMenuProps) {
   };
 
   const handleLogout = () => {
+    // 先清本地展示态，再尽力通知后端撤销令牌并清除共享会话文件（网络失败不阻断登出）
     logout();
     setOpen(false);
-    // 可选：调用后端清理 UM 会话
+    logoutUm().catch(() => {});
   };
 
   const handleLogin = () => {

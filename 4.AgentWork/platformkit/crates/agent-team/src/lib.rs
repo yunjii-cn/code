@@ -74,6 +74,7 @@ mod file_merge;
 mod context_budget;
 mod execution_settings;
 mod um_credentials;
+mod um_oauth;
 
 pub use error::{TeamError, Result};
 pub use agent_loop::{AgentLoop, AgentLoopConfig, AgentLoopResult, CancelToken, EventEmitter};
@@ -117,7 +118,15 @@ pub use execution_settings::{
     ExecutionSettings, DEFAULT_ACP_HISTORY_CHARS, SETTINGS_FILE as EXECUTION_SETTINGS_FILE,
 };
 pub use um_credentials::{
-    default_launcher_root, session_file_path, UmCredentialSource, UmCredentials, UmIdentityView,
+    clear_session as clear_um_session, default_launcher_root, save_session as save_um_session,
+    session_file_path, UmCredentialSource, UmCredentials, UmIdentityView,
+};
+pub use um_oauth::{
+    build_authorize_url as build_um_authorize_url, build_client as build_um_http_client,
+    exchange_code as exchange_um_code, fetch_userinfo as fetch_um_userinfo,
+    generate_code_verifier, parse_token_response,
+    parse_userinfo, pkce_s256, refresh_credentials as refresh_um_credentials,
+    revoke_token as revoke_um_token, TokenGrant as UmTokenGrant, UmOAuthConfig,
 };
 pub use executor::{
     ExecutorAdapter, ExecutorKind, ExecutorRequest, ExecutorResult,

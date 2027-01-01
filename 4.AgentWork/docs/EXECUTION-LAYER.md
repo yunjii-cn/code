@@ -418,3 +418,17 @@ PKCE S256）**，Issuer `https://um.yunjii.cn`，端点来自
 - 凭据落云集库 `site/aw/UM_CLIENT_ID` / `site/aw/UM_CLIENT_SECRET`，本机用户级 env 同名注入；明文不入 git。
 - 实测：启动器 CLI `GET /login` → 302 到 `um.yunjii.cn/php/oauth/authorize.php?client_id=100023&redirect_uri=http://127.0.0.1:8787/um-callback&code_challenge_method=S256`；
   UM 授权页对三个回调均正常渲染。详见 [`docs/UM-CREDENTIALS.md`](UM-CREDENTIALS.md) §6。
+
+## 19. UM 会话共享回写 + 自动续期 + 登出，启动器模块实跑验证（2027-01-01）
+
+- **会话共享**：AW 独立 OAuth 2.1 登录成功后把凭据写回启动器共享会话文件 `<root>/.launcher-user.json`
+  （同格式、含 `refresh_token`），`um:login-success` 载荷剥离 token；启动器 `/auth/me` 与下游引擎立即可见。
+- **自动续期**：`commands/um.rs::resolve_um_identity` 临期 60 秒或已过期且持 `refresh_token` 时调 token 端点
+  轮换并回写；运行态诊断与登录页同源。登出 `logout_um` 撤销令牌 + 清共享会话 + cancel 登录 + 事件。
+- **代码复用**：新增 `agent-team::um_oauth`（PKCE/授权 URL/换令牌/刷新/撤销/userinfo），桌面端 `auth.rs` 改为复用。
+- **回归**：`agent-team` **829+11+10**、`aw-desktop` **8**、前端 build+tsc、`verify_desktop_runtime.py` **14/14 PASS**
+  （`consoleErrors: []`、`um: null`）。
+- **跨仓实跑**：启动器 `modules --catalog` 发现 6 项（AW 可安装）；`module-install com.yunjii.agentwork.desktop`
+  按 catalog 钉死 commit 拉取至 `%TEMP%/yunjii-modcache-aw`，`yunjii.module.json` 解析出 `gpu_mode=off`、`idle_exit_secs=0`。
+- 文档：`docs/UM-CREDENTIALS.md` §7；启动器 `docs/agentwork-module-integration.md` §6。
+

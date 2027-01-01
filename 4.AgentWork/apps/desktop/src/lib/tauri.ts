@@ -1181,7 +1181,7 @@ export interface AiDiagnostics {
   enabled: boolean;
 }
 
-export type UmCredentialSource = "launcherEnv" | "launcherSession";
+export type UmCredentialSource = "launcherEnv" | "launcherSession" | "standalone";
 
 /** 脱敏 UM 身份（不含 token 原文） */
 export interface UmIdentityView {
@@ -1219,4 +1219,9 @@ export async function getRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
 /** 读取从云集启动器继承的 UM 身份（未登录返回 null） */
 export async function getLauncherUmIdentity(): Promise<UmIdentityView | null> {
   return invoke<UmIdentityView | null>("get_launcher_um_identity");
+}
+
+/** 退出登录：撤销 UM 令牌并清除共享会话文件（返回是否清掉了已落盘会话） */
+export async function logoutUm(): Promise<boolean> {
+  return invoke<boolean>("logout_um");
 }

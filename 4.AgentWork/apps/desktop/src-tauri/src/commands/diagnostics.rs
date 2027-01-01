@@ -186,5 +186,7 @@ pub async fn get_runtime_diagnostics(
             diag.window_title = title;
         }
     }
+    // 与 get_launcher_um_identity 同源：过期时自动续期，避免诊断显示“已过期未续”
+    diag.um = crate::commands::um::resolve_um_identity().await;
     Ok(diag)
 }

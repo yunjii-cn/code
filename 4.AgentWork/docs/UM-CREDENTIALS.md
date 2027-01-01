@@ -136,3 +136,46 @@ UM 登录页 ──302 redirect_uri──> 启动器 127.0.0.1:8787/um-callback?
   UM 授权页对 `127.0.0.1` / `localhost` / `aw.yunjii.cn` 三个回调均返回「授权登录 - AgentWork · AI 智能体工作台」。
 
 > 未覆盖：真实账号在授权页完成登录后的 code 换 token 回跳（需真人扫码/登录一次）。
+
+---
+
+## 7. 一次登录、两侧共享：会话回写 + 自动续期 + 登出（2027-01-01）
+
+### 7.1 闭环能力
+
+| 能力 | 实现 | 说明 |
+|---|---|---|
+| AW 独立登录写回共享会话 | `auth.rs::handle_um_callback` → `agent_team::save_um_session(<root>/.launcher-user.json)` | 字段与启动器 `LauncherUser` 同构（含 `refresh_token`），临时文件 + 原子替换 |
+| 过期/临期自动续期 | `commands/um.rs::resolve_um_identity` + `agent_team::refresh_um_credentials` | 临期 60 秒内或已过期且持 `refresh_token` → 调 token 端点轮换 → 回写共享会话，无需重新扫码 |
+| 登出 | `commands/auth.rs::logout_um` | 尽力撤销 access/refresh（RFC 7009）→ 清共享会话文件 → 取消进行中登录 → 发 `um:logout` 事件 |
+| 前端零 token | `auth.rs::event_user_payload` | `um:login-success` 载荷只含 `social_uid / nickname / avatar / faceimg`，单测断言不含 `access_token` / `refresh_token` |
+
+数据流：任一侧登录（启动器 `/login` 或 AW 浏览器授权）→ 都写同一 `<root>/.launcher-user.json`
+→ 启动器 `/auth/me`、AW `get_launcher_um_identity`、下游引擎 `MAYHUB_UM_*` 全部复用同一会话。
+
+### 7.2 代码落点
+
+- 新增 `platformkit/crates/agent-team/src/um_oauth.rs`：`UmOAuthConfig::from_env`（`UM_CLIENT_ID|UM_APPID`、
+  `UM_CLIENT_SECRET|UM_APPKEY`，端点可用 `UM_*_URL` 覆盖）、`generate_code_verifier`、`pkce_s256`、
+  `build_authorize_url`、`parse_token_response`（兼容 `{code:0,...}` 信封与标准平铺字段）、`parse_userinfo`、
+  `fetch_userinfo`、`exchange_code`、`refresh_credentials`（轮换制）、`revoke_token`。
+- `um_credentials.rs` 扩展：`refresh_token`、`UmCredentialSource::Standalone`、`load_session_raw`、
+  `needs_refresh(skew_ms)`、`with_grant`、`save_session`、`clear_session`。
+- 桌面端：`auth.rs` 改为复用 `agent_team::um_oauth`（不再自建 PKCE/HTTP 实现）；`um.rs` 解析带续期；
+  `diagnostics.rs` 的运行态诊断与 `get_launcher_um_identity` 同源；`UserMenu.tsx` 登出调用 `logout_um`；
+  `Settings.tsx` 身份来源标注「环境变量 / 会话文件 / AW 登录」。
+
+### 7.3 验证
+
+| 验证项 | 结果 |
+|---|---|
+| `cargo test -p agent-team --lib um_` | **12 passed**（新增 7 项：mock OAuth 本地服务真实 HTTP 走完 授权码换令牌 → userinfo → refresh 轮换 → 撤销；令牌响应与错误信封解析；会话落盘回读含 refresh_token、过期原始读取、清除幂等） |
+| `cargo test -p agent-team` 全量 | **829 + 11 + 10 全过** |
+| `cargo test -p aw-desktop --lib` | **8 passed**（含「事件载荷不泄露 token」单测） |
+| 前端 `npm run build` + `tsc --noEmit` | 通过 |
+| `verify_desktop_runtime.py` 真实运行态验收 | **14/14 PASS**，`consoleErrors: []`，启动快照 `um: null`，配置与 exe 已还原 |
+| 启动器模块实跑 | 启动器 `modules` 发现 6 个模块（AW 条目为可安装）；`module-install com.yunjii.agentwork.desktop` 按 catalog 钉死 commit 拉取并解析 `4.AgentWork/yunjii.module.json`（`launch.program=cmd.exe`、`gpu_mode=off`、`idle_exit_secs=0`） |
+
+> 仍未覆盖：真实账号在 UM 授权页完成登录后的 `code → token` 回跳（需真人扫码一次）；
+> 本机无 `UM_CLIENT_ID/SECRET` 时 `get_launcher_um_identity` 会跳过续期并返回 `null`，不阻断启动。
+

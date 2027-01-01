@@ -844,7 +844,11 @@ export default function Settings() {
                   value={
                     runtimeDiag.um
                       ? `${runtimeDiag.um.nickname || runtimeDiag.um.openid} · ${
-                          runtimeDiag.um.source === "launcherEnv" ? "环境变量" : "会话文件"
+                          runtimeDiag.um.source === "launcherEnv"
+                            ? "环境变量"
+                            : runtimeDiag.um.source === "standalone"
+                              ? "AW 登录"
+                              : "会话文件"
                         }${runtimeDiag.um.hasToken ? " · 已持凭据" : ""}`
                       : "未登录"
                   }
