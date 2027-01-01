@@ -4,6 +4,7 @@ REM   AgentWork Desktop - reproducible build entry (ASCII only)
 REM   Usage:
 REM     scripts\build-desktop.bat                 -> release exe (no installer)
 REM     set AW_DESKTOP_BUNDLES=nsis && scripts\build-desktop.bat
+REM   Cold start: installs workspace deps via pnpm when missing.
 REM ============================================================
 setlocal EnableExtensions
 
@@ -26,10 +27,23 @@ if errorlevel 1 (
   echo [FAIL] node not found.
   exit /b 1
 )
-echo [OK] cargo / node ready, CARGO_BUILD_JOBS=%CARGO_BUILD_JOBS%
+where pnpm >nul 2>&1
+if errorlevel 1 (
+  echo [FAIL] pnpm not found. Install pnpm 9+ ^(corepack enable pnpm^).
+  exit /b 1
+)
+echo [OK] cargo / node / pnpm ready, CARGO_BUILD_JOBS=%CARGO_BUILD_JOBS%
 
-echo [2/5] Building frontend (generates .build-version)...
-call npm run build
+echo [2/5] Building desktop frontend (generates .build-version)...
+if not exist "apps\desktop\node_modules" (
+  echo [2.1/5] Installing workspace deps: pnpm install --frozen-lockfile
+  call pnpm install --frozen-lockfile
+  if errorlevel 1 (
+    echo [FAIL] pnpm install failed.
+    exit /b 1
+  )
+)
+call pnpm --filter @aw/desktop build
 if errorlevel 1 (
   echo [FAIL] frontend build failed.
   exit /b 1
@@ -37,14 +51,14 @@ if errorlevel 1 (
 
 set "BUNDLES=%AW_DESKTOP_BUNDLES%"
 if not defined BUNDLES (
-  echo [3/5] Building release exe (cargo build --release -p aw-desktop^)...
+  echo [3/5] Building release exe ^(cargo build --release -p aw-desktop^)...
   call cargo build --release -p aw-desktop
   if errorlevel 1 (
     echo [FAIL] release build failed.
     exit /b 1
   )
 ) else (
-  echo [3/5] Building installer bundle (%BUNDLES%^)...
+  echo [3/5] Building installer bundle ^(%BUNDLES%^)...
   call npx tauri build --bundles %BUNDLES%
   if errorlevel 1 (
     echo [FAIL] tauri build failed.
@@ -54,7 +68,8 @@ if not defined BUNDLES (
 
 echo [4/5] Locating executable...
 set "EXE="
-if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
+if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\release\aw-desktop.exe" set "EXE=%CARGO_TARGET_DIR%\release\aw-desktop.exe"
+if not defined EXE if exist "target\release\aw-desktop.exe" set "EXE=target\release\aw-desktop.exe"
 if not defined EXE if exist "src-tauri\target\release\aw-desktop.exe" set "EXE=src-tauri\target\release\aw-desktop.exe"
 if not defined EXE (
   echo [FAIL] aw-desktop.exe not found in target\release.
